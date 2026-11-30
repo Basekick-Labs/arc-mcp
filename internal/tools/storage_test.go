@@ -582,6 +582,22 @@ func TestStorage_ClusterFilesUnpagedArc(t *testing.T) {
 	}
 }
 
+// An Arc that does not page, its manifest within limit but over the response
+// size: cut, no cursor, and a reason that says so.
+func TestStorage_ClusterFilesUnpagedCutToFit(t *testing.T) {
+	f := make([]string, 20)
+	for i := range f {
+		f[i] = fmt.Sprintf(`{"path":"db/cpu/f%03d.parquet","x":"%s"}`, i, strings.Repeat("a", 450))
+	}
+	fake := storageArc(true)
+	fake.routes["/api/v1/cluster/files"] = opsRoute{status: 200, body: `{"files":[` + strings.Join(f, ",") + `],"total":20}`}
+	cs := stSession(t, fake, opsOpts{maxChars: 4000})
+	r, text, isErr := callStorage(t, cs, map[string]any{"view": "cluster_files"})
+	if isErr || !r.Truncated || *r.Complete || r.NextCursor != "" || !strings.Contains(r.Reason, "fit the response size") {
+		t.Errorf("unpaged, cut to fit: %s", text)
+	}
+}
+
 // A page cut to fit whose last kept file has no path has no cursor to give:
 // refused, never read as the end of the walk.
 func TestStorage_ClusterFilesCutWithoutPath(t *testing.T) {

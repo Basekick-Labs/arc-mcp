@@ -368,7 +368,14 @@ func clusterFiles(res StorageResult, args StorageArgs, raw, data map[string]any,
 	case !paged && args.Cursor != "":
 		res.Reason = "This Arc (before 26.06.2) does not page cluster_files and ignores cursor: this is the whole manifest."
 	}
+	reason := res.Reason
 	r, text, failed := fitItems(res, "arc_storage", res.View, n, func(r *StorageResult, k int) {
+		r.Reason = reason
+		if !paged && reason == "" && k < len(files) {
+			// Within limit but cut to fit the response size: with no cursor
+			// to hand out, the reason is all that says more exist.
+			r.Reason = "This Arc (before 26.06.2) does not page cluster_files: it sent the whole manifest, and only its first files fit the response size; it ignores cursor. Use database to narrow it."
+		}
 		d := cloneMap(data)
 		d["files"] = files[:k]
 		r.NextCursor = ""
