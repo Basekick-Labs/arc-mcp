@@ -36,7 +36,9 @@ arc:
   maxResponseSize: 50000
   # Tool groups arc-mcp serves (ARC_MCP_TOOLS): data, ops for Arc's health
   # and metrics tools, and enterprise for its licence, clustering and
-  # schedulers. A list: --set 'arc.tools={data,ops}'.
+  # schedulers. admin (compaction, tiering) needs an admin token, no data
+  # and, over HTTP, http.tokenSecretRef: a second release. A list:
+  # --set 'arc.tools={data,ops}'.
   tools:
     - data
 
