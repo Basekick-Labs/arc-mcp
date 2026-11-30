@@ -128,7 +128,7 @@ func TestAdminStartup(t *testing.T) {
 			defer arc.Close()
 			arcURL := arc.URL
 			if tt.down {
-				l, err := net.Listen("tcp", "127.0.0.1:0")
+				l, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
 				if err != nil {
 					t.Fatal(err)
 				}
