@@ -10,6 +10,7 @@ import (
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -65,6 +66,17 @@ func (f *fakeArc) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write(b)
 		return
 	}
+	if r.URL.Path == "/api/v1/compaction/status" {
+		// arc_storage: Arc's admin-only route, as RequireAdmin answers it.
+		f.enterprise.Add(1)
+		if !slices.Contains(perms, "admin") {
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = io.WriteString(w, `{"success":false,"error":"Permission denied: admin required"}`)
+			return
+		}
+		_, _ = io.WriteString(w, `{"manager":{"active_jobs":0},"schedulers":{}}`)
+		return
+	}
 	if r.URL.Path == "/api/v1/cluster" {
 		// arc_enterprise: a standalone Arc's answer, its reason naming the
 		// token that reached it.
@@ -99,7 +111,7 @@ func setup(t *testing.T, fake *fakeArc) (*Verifier, *httptest.Server) {
 	v := New(client)
 	client.EnablePassthrough(v.Forget)
 	server := mcp.NewServer(&mcp.Implementation{Name: "arc-mcp", Version: "test"}, nil)
-	tools.RegisterAll(server, client, tools.Groups{Data: true, Enterprise: true}, 500, 50_000)
+	tools.RegisterAll(server, client, tools.Groups{Data: true, Enterprise: true, Admin: true}, 500, 50_000)
 	server.AddReceivingMiddleware(Middleware)
 	srv := httptest.NewServer(httpserve.Handler(server, httpserve.Options{Verify: v.Verify, MaxConcurrent: 8}))
 	t.Cleanup(srv.Close)
@@ -331,6 +343,32 @@ func TestOverScopedWarnedOncePerToken(t *testing.T) {
 	}
 	if n := strings.Count(buf.String(), "caller arc-token:9 carries admin"); n != 1 {
 		t.Errorf("%d warnings, want 1:\n%s", n, buf.String())
+	}
+}
+
+// arc_storage in passthrough: an admin caller reads, a read caller gets
+// needs_admin naming its own token, and with the admin group on an admin
+// caller is not warned about (a write-only one still is).
+func TestStorageInPassthrough(t *testing.T) {
+	var buf bytes.Buffer
+	var mu sync.Mutex
+	log.SetOutput(writerFunc(func(p []byte) (int, error) { mu.Lock(); defer mu.Unlock(); return buf.Write(p) }))
+	t.Cleanup(func() { log.SetOutput(io.Discard) })
+	fake := &fakeArc{tokens: map[string]int64{"adm": 1, "rd": 2, "wr": 3}, perms: map[string][]string{"adm": {"read", "admin"}, "wr": {"read", "write"}}}
+	v, srv := setup(t, fake)
+	v.AdminGroup = true
+	params := `{"name":"arc_storage","arguments":{"view":"compaction_status"}}`
+	if status, body := callTool(t, srv, "adm", params); status != 200 || !strings.Contains(body, `\"state\":\"active\"`) {
+		t.Errorf("admin caller: %d %s", status, body)
+	}
+	if status, body := callTool(t, srv, "rd", params); status != 200 || !strings.Contains(body, `needs_admin`) || !strings.Contains(body, "Your Arc token lacks the admin permission") {
+		t.Errorf("read caller: %d %s", status, body)
+	}
+	callTool(t, srv, "wr", params)
+	mu.Lock()
+	defer mu.Unlock()
+	if strings.Contains(buf.String(), "arc-token:1 carries") || !strings.Contains(buf.String(), "arc-token:3 carries write") {
+		t.Errorf("warnings:\n%s", buf.String())
 	}
 }
 

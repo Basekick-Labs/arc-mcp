@@ -42,6 +42,15 @@ func TestTokenScopeLog(t *testing.T) {
 	}
 }
 
+// With the admin group on, the token's admin is what its tools need: no
+// over-scope warning, the permissions still listed.
+func TestTokenScopeLog_AdminGroup(t *testing.T) {
+	lines := tokenScopeLog([]string{"read", "write", "delete", "admin"}, true, true)
+	if len(lines) != 1 || lines[0] != "Arc token permissions: read, write, delete, admin" {
+		t.Errorf("admin group: %v", lines)
+	}
+}
+
 // An RBAC-only token (created with "permissions": []) reports no direct
 // permissions. That is not "read-only": its roles decide, and verify does not
 // report them, so the log must say so rather than print an empty list.
