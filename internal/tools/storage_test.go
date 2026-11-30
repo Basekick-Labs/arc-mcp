@@ -535,3 +535,64 @@ func TestStorage_ArgumentsRefusedBeforeArc(t *testing.T) {
 		}
 	}
 }
+
+// stManifest is n manifest files as an Arc before 26.06.2 sends them: the
+// whole manifest, no next_cursor.
+func stManifest(n int) string {
+	f := make([]string, n)
+	for i := range f {
+		f[i] = fmt.Sprintf(`{"path":"db/cpu/f%03d.parquet","tier":"hot"}`, i)
+	}
+	return fmt.Sprintf(`{"files":[%s],"total":%d}`, strings.Join(f, ","), n)
+}
+
+// An Arc that does not page (26.05.1, 26.06.1) sends the whole manifest and
+// ignores cursor: the answer keeps limit files, hands out no cursor (one
+// would read the same page forever) and says why.
+func TestStorage_ClusterFilesUnpagedArc(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		args     map[string]any
+		files    int
+		returned int
+		complete bool
+		reason   string
+	}{
+		{"300 files, limit 10", map[string]any{"limit": 10}, 300, 10, false, "does not page cluster_files: it sent the whole manifest"},
+		{"a cursor is ignored", map[string]any{"limit": 10, "cursor": "db/cpu/f009.parquet"}, 300, 10, false, "it ignores cursor"},
+		{"database filter", map[string]any{"limit": 10, "database": "db"}, 300, 10, false, "Use database"},
+		{"fewer than limit", map[string]any{}, 5, 5, true, ""},
+		{"fewer than limit, with a cursor", map[string]any{"cursor": "x"}, 5, 5, true, "this is the whole manifest"},
+	} {
+		fake := storageArc(true)
+		fake.routes["/api/v1/cluster/files"] = opsRoute{status: 200, body: stManifest(tt.files)}
+		cs := stSession(t, fake, opsOpts{})
+		tt.args["view"] = "cluster_files"
+		r, text, isErr := callStorage(t, cs, tt.args)
+		files := listOf(t, r, "files")
+		if isErr || len(files) != tt.returned || r.NextCursor != "" || *r.Complete != tt.complete || r.Truncated == tt.complete ||
+			(tt.reason == "") != (r.Reason == "") || !strings.Contains(r.Reason, tt.reason) || stringField(files[0], "path") != "db/cpu/f000.parquet" {
+			t.Errorf("%s: %s", tt.name, text)
+		}
+	}
+	// A paging Arc's last page carries next_cursor "": the walk is over.
+	cs := stSession(t, storageArc(true), opsOpts{})
+	if r, text, _ := callStorage(t, cs, map[string]any{"view": "cluster_files"}); r.NextCursor != "" || !*r.Complete || r.Reason != "" {
+		t.Errorf("last page: %s", text)
+	}
+}
+
+// A page cut to fit whose last kept file has no path has no cursor to give:
+// refused, never read as the end of the walk.
+func TestStorage_ClusterFilesCutWithoutPath(t *testing.T) {
+	f := make([]string, 20)
+	for i := range f {
+		f[i] = fmt.Sprintf(`{"tier":"hot","x":"%s%d"}`, strings.Repeat("a", 450), i)
+	}
+	fake := storageArc(true)
+	fake.routes["/api/v1/cluster/files"] = opsRoute{status: 200, body: `{"files":[` + strings.Join(f, ",") + `],"next_cursor":"","total":20}`}
+	cs := stSession(t, fake, opsOpts{maxChars: 4000})
+	if _, text, isErr := callStorage(t, cs, map[string]any{"view": "cluster_files"}); !isErr || !strings.Contains(text, "unexpected") {
+		t.Errorf("a cut page without paths: %s", text)
+	}
+}

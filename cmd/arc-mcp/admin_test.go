@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/basekick-labs/arc-mcp/internal/arc"
 	"github.com/basekick-labs/arc-mcp/internal/tools"
 )
 
@@ -49,6 +50,26 @@ func TestCheckAdminConfig(t *testing.T) {
 		if err := checkAdminConfig(off, tt.passthrough, tt.transport, tt.httpToken, tt.insecure); err != nil {
 			t.Errorf("%s without admin: %v", tt.name, err)
 		}
+	}
+}
+
+// Passthrough's verifier knows whether the admin group is served, and
+// forgets a token Arc rejects.
+func TestNewCallerVerifier(t *testing.T) {
+	for _, g := range []tools.Groups{{Data: true}, {Admin: true}, {Data: true, Admin: true}} {
+		client := arc.NewClient("http://127.0.0.1:1", "", time.Second)
+		if v := newCallerVerifier(client, g); v.AdminGroup != g.Admin || !client.Passthrough() {
+			t.Errorf("%s: AdminGroup %v, passthrough %v", g, v.AdminGroup, client.Passthrough())
+		}
+	}
+}
+
+// With an inbound token already set, the --insecure-listen refusal does not
+// ask for one.
+func TestCheckAdminConfig_InsecureListenWithToken(t *testing.T) {
+	err := checkAdminConfig(tools.Groups{Admin: true}, false, "http", "x", true)
+	if err == nil || strings.Contains(err.Error(), "ARC_MCP_HTTP_TOKEN") {
+		t.Errorf("%v", err)
 	}
 }
 
@@ -106,6 +127,7 @@ func TestAdminStartup(t *testing.T) {
 		{"admin token, admin,enterprise,ops", []string{"--tools=admin,enterprise,ops"}, nil, `["admin"]`, false, "", 2, "arc-mcp server starting"},
 		{"Arc auth off", []string{"--tools=admin"}, nil, "404", false, "", 2, "admin permission was not checked"},
 		{"Arc down", []string{"--tools=admin"}, nil, `["read"]`, true, "", -1, "admin permission was not checked"},
+		{"no Arc token", []string{"--tools=admin"}, []string{"ARC_TOKEN="}, `["read"]`, false, "", 1, "no Arc token is set"},
 		{"default, read token", nil, nil, `["read"]`, false, "", 2, "Arc token permissions: read\n"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {

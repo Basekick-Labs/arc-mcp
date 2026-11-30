@@ -46,7 +46,7 @@ var (
 		"tiering_status":        {route: "/api/v1/tiering/status", notServed: stateNotServed, notServedText: tieringOff},
 		"tiering_stats":         {route: "/api/v1/tiering/stats", list: "recent_migrations", notServed: stateNotServed, notServedText: tieringOff},
 		"tiering_files":         {route: "/api/v1/tiering/files", list: "files", notServed: stateNotServed, notServedText: tieringOff},
-		"cluster_files":         {route: "/api/v1/cluster/files", list: "files", notServed: stateNotServed, notServedText: "This Arc does not serve /api/v1/cluster/files (Arc serves it since 26.05.1)."},
+		"cluster_files":         {route: "/api/v1/cluster/files", list: "files", notServed: stateNotServed, notServedText: "This Arc does not serve /api/v1/cluster/files (Arc serves it since 26.05.1, and pages it since 26.06.2)."},
 	}
 	// storageArgViews says which views take which argument.
 	storageArgViews = map[string][]string{
@@ -127,9 +127,12 @@ func checkStorageArgs(a StorageArgs) string {
 	if _, ok := storageViews[a.View]; !ok {
 		return "view must be one of " + orList(storageViewNames)
 	}
-	for arg, given := range map[string]bool{"database": a.Database != "", "tier": a.Tier != "", "limit": a.Limit != 0, "cursor": a.Cursor != "", "cycle_id": a.CycleID != 0} {
-		if given && !slices.Contains(storageArgViews[arg], a.View) {
-			return arg + " applies only to view " + orList(storageArgViews[arg])
+	for _, g := range []struct {
+		arg   string
+		given bool
+	}{{"database", a.Database != ""}, {"tier", a.Tier != ""}, {"limit", a.Limit != 0}, {"cursor", a.Cursor != ""}, {"cycle_id", a.CycleID != 0}} {
+		if g.given && !slices.Contains(storageArgViews[g.arg], a.View) {
+			return g.arg + " applies only to view " + orList(storageArgViews[g.arg])
 		}
 	}
 	switch {
@@ -159,7 +162,7 @@ func RegisterStorage(server *mcp.Server, client *arc.Client, maxResponseChars in
 		Description: "Read Arc's storage maintenance (needs an Arc token with the admin permission). view: " +
 			"compaction_status, compaction_stats, compaction_candidates (partitions waiting; Arc lists storage to answer), compaction_history (recent jobs, oldest first; cycle_id filters), " +
 			"tiering_status, tiering_stats, tiering_files (database and tier filter it), " +
-			"cluster_files (the cluster's file manifest, a page at a time). " +
+			"cluster_files (the cluster's file manifest, a page at a time on Arc 26.06.2 and later). " +
 			"Each answer has a state: active, not_enabled, not_licensed, not_served or needs_admin; these are results to report, not failures. " +
 			"Compaction and tiering are the answering node's own (compaction runs on the node holding the compactor lease). " +
 			"cluster_files is costly for Arc: a first page (no cursor) can sort every manifest key, and a database filter reads and sorts all that database's files on every page. " +
@@ -292,7 +295,7 @@ func readStorage(ctx context.Context, client *arc.Client, args StorageArgs, maxC
 	case "tiering_files":
 		return tieringFiles(res, args, data, items, maxChars)
 	case "cluster_files":
-		return clusterFiles(res, obj, data, items, maxChars)
+		return clusterFiles(res, args, obj, data, items, maxChars)
 	}
 	return fitItems(res, "arc_storage", args.View, limit, func(r *StorageResult, k int) {
 		d := cloneMap(data)
@@ -334,8 +337,11 @@ func tieringFiles(res StorageResult, args StorageArgs, data map[string]any, file
 // page that came back empty (files removed since the walk began); when it
 // drops files to fit, it is the last path kept, so the next page starts
 // right after it. Arc's total is the page's size, so it becomes returned.
-func clusterFiles(res StorageResult, raw, data map[string]any, files []any, maxChars int) (StorageResult, string, string) {
-	arcNext, _ := raw["next_cursor"].(string)
+// Arc pages since 26.06.2, and its paged answer always carries next_cursor
+// ("" at the end); an answer without it is the whole manifest, cut here to
+// limit, with no cursor, since that Arc ignores one.
+func clusterFiles(res StorageResult, args StorageArgs, raw, data map[string]any, files []any, maxChars int) (StorageResult, string, string) {
+	arcNext, paged := raw["next_cursor"].(string)
 	rawFiles, _ := raw["files"].([]any)
 	if len(rawFiles) != len(files) {
 		return res, "", errNotArc.Error()
@@ -352,23 +358,38 @@ func clusterFiles(res StorageResult, raw, data map[string]any, files []any, maxC
 	}
 	delete(data, "total")
 	delete(data, "next_cursor")
-	if len(files) == 0 && arcNext != "" {
+	n := len(files)
+	switch {
+	case paged && n == 0 && arcNext != "":
 		res.Reason = "This page is empty (files removed since the walk began), but the walk is not over: call again with cursor set to next_cursor."
+	case !paged && n > storageLimit(args):
+		n = storageLimit(args)
+		res.Reason = "This Arc (before 26.06.2) does not page cluster_files: it sent the whole manifest, and these are its first files; it ignores cursor. Use database to narrow it."
+	case !paged && args.Cursor != "":
+		res.Reason = "This Arc (before 26.06.2) does not page cluster_files and ignores cursor: this is the whole manifest."
 	}
-	r, text, failed := fitItems(res, "arc_storage", res.View, len(files), func(r *StorageResult, k int) {
+	r, text, failed := fitItems(res, "arc_storage", res.View, n, func(r *StorageResult, k int) {
 		d := cloneMap(data)
 		d["files"] = files[:k]
-		r.NextCursor = arcNext
-		if k > 0 && k < len(files) {
-			r.NextCursor = stringField(rawFiles[k-1], "path")
+		r.NextCursor = ""
+		if paged {
+			r.NextCursor = arcNext
+			if k > 0 && k < len(files) {
+				r.NextCursor = stringField(rawFiles[k-1], "path")
+			}
 		}
-		complete := r.NextCursor == ""
+		complete := k == len(files) && r.NextCursor == ""
 		r.Data, r.Returned, r.Truncated, r.Complete = d, &k, k < len(files), &complete
 	}, maxChars)
-	if failed == "" && len(files) > 0 && *r.Returned == 0 {
+	switch {
+	case failed != "":
+	case len(files) > 0 && *r.Returned == 0:
 		// A page of none of Arc's files would hand back a cursor that
 		// makes no progress.
 		return res, "", tooSmallText("One file of Arc's cluster_files answer", maxChars)
+	case paged && r.Truncated && r.NextCursor == "":
+		// The last file kept has no path to resume after.
+		return res, "", errNotArc.Error()
 	}
 	return r, text, failed
 }

@@ -173,9 +173,7 @@ func main() {
 	client := arc.NewClient(*arcURL, *arcToken, *timeout)
 	var callerVerifier *callerauth.Verifier
 	if passthrough {
-		callerVerifier = callerauth.New(client)
-		callerVerifier.AdminGroup = groups.Admin
-		client.EnablePassthrough(callerVerifier.Forget)
+		callerVerifier = newCallerVerifier(client, groups)
 	}
 
 	// The HTTP listener is opened and checked (address guard, TLS files)
@@ -249,7 +247,11 @@ func main() {
 			}
 		}
 	}
-	if groups.Admin && !passthrough && !verified {
+	switch {
+	case !groups.Admin || passthrough || verified:
+	case *arcToken == "":
+		log.Print("Warning: --tools admin: no Arc token is set, so arc_storage's calls get Arc's 401 unless Arc's authentication is off")
+	default:
 		log.Print("Warning: --tools admin: whether the Arc token has the admin permission was not checked; arc_storage answers needs_admin if it lacks it")
 	}
 
@@ -519,8 +521,8 @@ func resolveToken(flagValue string) (string, error) {
 
 // serverInstructions is what every client receives on connect, for the tool
 // groups served: the data text alone by default, byte for byte what it was
-// before groups existed, and a paragraph on the operations tools and on the
-// Enterprise tool when they are on. Per-tool detail lives in the tool
+// before groups existed, and a paragraph on the operations tools, the
+// Enterprise tool and the admin tool when they are on. Per-tool detail lives in the tool
 // descriptions.
 func serverInstructions(maxRows int, groups tools.Groups) string {
 	var parts []string
@@ -548,8 +550,8 @@ func serverInstructions(maxRows int, groups tools.Groups) string {
 // there is no query to give habits for.
 const opsOnlyLead = "Arc is a time-series lakehouse. This server has only its operations tools: they report on the Arc server itself, and cannot read the data stored in it."
 
-// serverOnlyLead replaces the data text when the Enterprise tool is on
-// without the data tools, with or without the operations tools.
+// serverOnlyLead replaces the data text when the Enterprise or the admin
+// tool is on without the data tools, with or without the operations tools.
 const serverOnlyLead = "Arc is a time-series lakehouse. This server has only tools that report on the Arc server itself: they cannot read the data stored in it."
 
 // enterpriseInstructions is the paragraph on arc_enterprise.
@@ -601,12 +603,24 @@ func checkAdminConfig(groups tools.Groups, passthrough bool, transport, httpToke
 	switch {
 	case groups.Data:
 		return errors.New(lead + "the data tools would query with it. Run two servers, one with --tools=data[,ops,enterprise] and a read token, one with --tools=admin[,enterprise,ops] and the admin token (or use --auth-mode passthrough)")
+	case transport == "http" && insecureListen && httpToken != "":
+		return errors.New(lead + "drop --insecure-listen")
 	case transport == "http" && insecureListen:
 		return errors.New(lead + "drop --insecure-listen, and set ARC_MCP_HTTP_TOKEN_FILE (or ARC_MCP_HTTP_TOKEN) so only your clients can use it")
 	case transport == "http" && httpToken == "":
 		return errors.New(lead + "over HTTP every client of the endpoint would act with it. Set ARC_MCP_HTTP_TOKEN_FILE (or ARC_MCP_HTTP_TOKEN), even on loopback")
 	}
 	return nil
+}
+
+// newCallerVerifier is passthrough's caller verifier, told whether the admin
+// group is served (an admin caller is then not warned about), and hooked to
+// client so a token Arc rejects is forgotten.
+func newCallerVerifier(client *arc.Client, groups tools.Groups) *callerauth.Verifier {
+	v := callerauth.New(client)
+	v.AdminGroup = groups.Admin
+	client.EnablePassthrough(v.Forget)
+	return v
 }
 
 // checkAdminToken refuses the admin group when Arc verified the token and it

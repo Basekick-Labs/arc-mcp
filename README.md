@@ -495,11 +495,11 @@ Each call is one GET to a fixed route.
 | `compaction_status` | `/api/v1/compaction/status` | Jobs running and done, the hourly and daily schedulers |
 | `compaction_stats` | `/api/v1/compaction/stats` | Totals, the last cycle, the last 10 jobs |
 | `compaction_candidates` | `/api/v1/compaction/candidates` | Partitions waiting for compaction: Arc's `count` as `total`, the first `limit` (default 100). Arc lists storage to answer |
-| `compaction_history` | `/api/v1/compaction/history` | Recent jobs, oldest first (`limit`, default 10, at most 100); `cycle_id` filters on an Arc that supports it, and an Arc that does not (26.09.4 and earlier) is said so, its unfiltered jobs not shown |
+| `compaction_history` | `/api/v1/compaction/history` | Recent jobs, oldest first (`limit`, default 10, at most 100; Arc 26.09.4 and earlier keep only the last 10); `cycle_id` filters on an Arc that supports it, and an Arc that does not (26.09.4 and earlier) is said so, its unfiltered jobs not shown |
 | `tiering_status` | `/api/v1/tiering/status` | The tiering manager and each tier |
 | `tiering_stats` | `/api/v1/tiering/stats` | Per-tier totals and the last migrations |
 | `tiering_files` | `/api/v1/tiering/files` | Files, filtered by `database` and `tier`, at most `limit` (default 100). Arc 26.09.4 and earlier ignore `tier` when `database` is set and cut at the limit first: the answer then says `tier_filter_ignored_by_arc` and `complete: false`, and is not re-filtered |
-| `cluster_files` | `/api/v1/cluster/files` | The cluster's file manifest, one page of `limit` (default 100) per call, `database` filters it |
+| `cluster_files` | `/api/v1/cluster/files` | The cluster's file manifest, one page of `limit` (default 100) per call, `database` filters it. Arc pages it since 26.06.2: an older Arc (26.05.1, 26.06.1) sends the whole manifest and ignores `cursor`, so the answer is its first `limit` files, with no `next_cursor` and `complete: false` when more exist |
 
 `state` is one of `active`, `not_enabled` (compaction off on that node, or
 clustering off), `not_licensed` (including a licence that lapsed after Arc
@@ -511,9 +511,10 @@ the node holding the compactor lease.
 `cluster_files` costs Arc more than it looks: a first page can sort every key of
 the manifest, and a `database` filter reads and sorts all of that database's
 files on every page. Walk it with `cursor` set to the previous answer's
-`next_cursor` rather than asking for the first page again. A page can be empty
-and still carry a `next_cursor` (files removed since the walk began): the walk is
-over only when `next_cursor` is absent (`complete: true`). Answers fit
+`next_cursor` rather than asking for the first page again (Arc 26.06.2 and
+later). A page can be empty and still carry a `next_cursor` (files removed since
+the walk began): the walk is over only when `next_cursor` is absent and
+`complete` is true. Answers fit
 `--max-response-size` by leaving out whole items (`returned`, `truncated`;
 `cluster_files`' cursor is then the last path kept), and every string from Arc
 is capped at 500 characters.
