@@ -591,10 +591,13 @@ func TestStorage_ClusterFilesUnpagedCutToFit(t *testing.T) {
 	}
 	fake := storageArc(true)
 	fake.routes["/api/v1/cluster/files"] = opsRoute{status: 200, body: `{"files":[` + strings.Join(f, ",") + `],"total":20}`}
-	cs := stSession(t, fake, opsOpts{maxChars: 4000})
-	r, text, isErr := callStorage(t, cs, map[string]any{"view": "cluster_files"})
-	if isErr || !r.Truncated || *r.Complete || r.NextCursor != "" || !strings.Contains(r.Reason, "fit the response size") {
-		t.Errorf("unpaged, cut to fit: %s", text)
+	for _, args := range []map[string]any{{}, {"cursor": "db/cpu/f003.parquet"}, {"limit": 15}} {
+		cs := stSession(t, fake, opsOpts{maxChars: 4000})
+		args["view"] = "cluster_files"
+		r, text, isErr := callStorage(t, cs, args)
+		if isErr || !r.Truncated || *r.Complete || r.NextCursor != "" || !strings.Contains(r.Reason, "fit the response size") {
+			t.Errorf("unpaged, cut to fit, %v: %s", args, text)
+		}
 	}
 }
 
