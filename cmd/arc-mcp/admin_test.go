@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net"
@@ -11,6 +12,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/basekick-labs/arc-mcp/internal/tools"
 )
@@ -134,7 +136,11 @@ func TestAdminStartup(t *testing.T) {
 				_ = l.Close()
 			}
 			args, _ := json.Marshal(tt.args)
-			cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestAdminStartup$")
+			// A configuration that should refuse but serves HTTP instead
+			// would block: the deadline turns that into a failure.
+			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestAdminStartup$")
 			var env []string
 			for _, kv := range os.Environ() {
 				if !strings.HasPrefix(kv, "ARC_") {
