@@ -46,7 +46,7 @@ var (
 		"tiering_status":        {route: "/api/v1/tiering/status", notServed: stateNotServed, notServedText: tieringOff},
 		"tiering_stats":         {route: "/api/v1/tiering/stats", list: "recent_migrations", notServed: stateNotServed, notServedText: tieringOff},
 		"tiering_files":         {route: "/api/v1/tiering/files", list: "files", notServed: stateNotServed, notServedText: tieringOff},
-		"cluster_files":         {route: "/api/v1/cluster/files", list: "files", notServed: stateNotServed, notServedText: notServedText("/api/v1/cluster/files")},
+		"cluster_files":         {route: "/api/v1/cluster/files", list: "files", notServed: stateNotServed, notServedText: "This Arc does not serve /api/v1/cluster/files (Arc serves it since 26.05.1)."},
 	}
 	// storageArgViews says which views take which argument.
 	storageArgViews = map[string][]string{

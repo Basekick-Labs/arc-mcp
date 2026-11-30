@@ -33,6 +33,7 @@ type fakeArc struct {
 	verifies   atomic.Int32
 	queries    atomic.Int32
 	enterprise atomic.Int32
+	notGET     atomic.Int32
 	// verifyStatus, when set, is every verify call's answer.
 	verifyStatus int
 	verifyGate   chan struct{}
@@ -69,6 +70,9 @@ func (f *fakeArc) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path == "/api/v1/compaction/status" {
 		// arc_storage: Arc's admin-only route, as RequireAdmin answers it.
 		f.enterprise.Add(1)
+		if r.Method != http.MethodGet {
+			f.notGET.Add(1)
+		}
 		if !slices.Contains(perms, "admin") {
 			w.WriteHeader(http.StatusForbidden)
 			_, _ = io.WriteString(w, `{"success":false,"error":"Permission denied: admin required"}`)
@@ -365,6 +369,9 @@ func TestStorageInPassthrough(t *testing.T) {
 		t.Errorf("read caller: %d %s", status, body)
 	}
 	callTool(t, srv, "wr", params)
+	if n := fake.notGET.Load(); n != 0 {
+		t.Errorf("%d requests to Arc were not GETs", n)
+	}
 	mu.Lock()
 	defer mu.Unlock()
 	if strings.Contains(buf.String(), "arc-token:1 carries") || !strings.Contains(buf.String(), "arc-token:3 carries write") {

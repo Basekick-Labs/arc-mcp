@@ -209,7 +209,7 @@ func TestStorage_States(t *testing.T) {
 		{"compaction_status", opsRoute{}, stateNotEnabled, "compaction.enabled=false"},
 		{"compaction_history", opsRoute{}, stateNotEnabled, "compaction.enabled=false"},
 		{"tiering_files", opsRoute{}, stateNotServed, "not licensed, when Arc started"},
-		{"cluster_files", opsRoute{}, stateNotServed, "since 26.02.1"},
+		{"cluster_files", opsRoute{}, stateNotServed, "since 26.05.1"},
 		{"compaction_stats", opsRoute{status: 403, body: stAdminRequired}, stateNeedsAdmin, "This server's Arc token lacks the admin permission"},
 		{"cluster_files", opsRoute{status: 403, body: stAdminRequired}, stateNeedsAdmin, "/api/v1/cluster/files"},
 		{"tiering_status", opsRoute{status: 403, body: stLicenceLapsed}, stateNotLicensed, "lapsed after Arc started"},
@@ -227,6 +227,37 @@ func TestStorage_States(t *testing.T) {
 		r, text, isErr := callStorage(t, cs, map[string]any{"view": tt.view})
 		if isErr || r.State != tt.state || !strings.Contains(r.Reason, tt.reason) || r.Data != nil {
 			t.Errorf("%s %v: %s", tt.view, tt.route, text)
+		}
+	}
+}
+
+// Every view: Fiber's 404 means compaction off on compaction views and "not
+// served" elsewhere; the admin 403 is needs_admin everywhere; the licence
+// 403 is not_licensed on the tiering views.
+func TestStorage_StatesPerView(t *testing.T) {
+	for _, view := range storageViewNames {
+		for _, tt := range []struct {
+			route opsRoute
+			state string
+		}{
+			{opsRoute{}, map[bool]string{true: stateNotEnabled, false: stateNotServed}[strings.HasPrefix(view, "compaction_")]},
+			{opsRoute{status: 403, body: stAdminRequired}, stateNeedsAdmin},
+			{opsRoute{status: 403, body: stLicenceLapsed}, stateNotLicensed},
+		} {
+			if tt.state == stateNotLicensed && !strings.HasPrefix(view, "tiering_") {
+				continue
+			}
+			fake := storageArc(true)
+			route := storageViews[view].route
+			if tt.route == (opsRoute{}) {
+				delete(fake.routes, route)
+			} else {
+				fake.routes[route] = tt.route
+			}
+			cs := stSession(t, fake, opsOpts{})
+			if r, text, isErr := callStorage(t, cs, map[string]any{"view": view}); isErr || r.State != tt.state {
+				t.Errorf("%s %d: %s", view, tt.route.status, text)
+			}
 		}
 	}
 }
