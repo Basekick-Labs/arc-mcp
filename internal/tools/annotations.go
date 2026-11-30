@@ -40,4 +40,7 @@ func RegisterAll(server *mcp.Server, client *arc.Client, groups Groups, maxRows,
 	if groups.Enterprise {
 		RegisterEnterprise(server, client, maxResponseChars)
 	}
+	if groups.Admin {
+		RegisterStorage(server, client, maxResponseChars)
+	}
 }

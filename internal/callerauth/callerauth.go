@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -48,8 +49,11 @@ const (
 
 // Verifier verifies callers' tokens with Arc and remembers valid ones.
 type Verifier struct {
-	client *arc.Client
-	now    func() time.Time
+	// AdminGroup is set when the admin tool group is served: set it before
+	// the first Verify.
+	AdminGroup bool
+	client     *arc.Client
+	now        func() time.Time
 	// verifyCaller is client.VerifyCaller; tests replace it.
 	verifyCaller func(context.Context, string) (arc.Caller, error)
 	slots        chan struct{}
@@ -240,7 +244,11 @@ func (v *Verifier) Forget(token string) {
 
 // warnOverScoped logs once per token id when a caller's token carries more
 // than read: arc-mcp only reads, and the caller should use a read token.
+// With the admin group on, an admin token is what its tools need.
 func (v *Verifier) warnOverScoped(caller arc.Caller) {
+	if v.AdminGroup && slices.Contains(caller.Permissions, "admin") {
+		return
+	}
 	var over []string
 	for _, p := range caller.Permissions {
 		switch p {
