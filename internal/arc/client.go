@@ -100,7 +100,14 @@ func arcErrorFrom(op string, statusCode int, snippet []byte) *Error {
 	e := &Error{Kind: kind, Status: statusCode, Detail: detail}
 	switch {
 	case statusCode == http.StatusBadRequest:
-		e.Message = refusalText(snippet)
+		if op == "query" && isDuckDBError(snippet) {
+			if message := queryErrorFromBody(snippet); message != "" {
+				e.Kind = KindQuery
+				e.Message = message
+			}
+		} else {
+			e.Message = refusalText(snippet)
+		}
 	case statusCode == http.StatusTooManyRequests:
 		// Arc's governance refusal: a fixed reason such as "Rate limit
 		// exceeded: 10 queries per minute" or "Daily query quota exceeded".
@@ -113,10 +120,14 @@ func arcErrorFrom(op string, statusCode int, snippet []byte) *Error {
 		}
 	case op == "query" && statusCode == http.StatusGatewayTimeout:
 		e.Message = timedOutHint
-	case op == "query" && statusCode == http.StatusServiceUnavailable && strings.Contains(errorField(snippet), "retry the query"):
-		// Arc's fixed answer when data the query read was removed while it
-		// ran (retention, compaction, a delete): the one failure a retry fixes.
-		e.Message = "data it read was removed while it ran (retention, compaction or a delete). Run it again once."
+	case op == "query" && statusCode == http.StatusServiceUnavailable:
+		if isOutOfMemory(snippet) {
+			e.Message = outOfMemoryHint
+		} else if strings.Contains(errorField(snippet), "retry the query") {
+			// Arc's fixed answer when data the query read was removed while it
+			// ran (retention, compaction, a delete): the one failure a retry fixes.
+			e.Message = "data it read was removed while it ran (retention, compaction or a delete). Run it again once."
+		}
 	}
 	return e
 }
@@ -129,7 +140,9 @@ const outOfMemoryHint = "Arc ran out of memory running it. Aggregate (time_bucke
 // is advice for the model's own query.
 func OutOfMemory(err error) bool {
 	var ae *Error
-	return errors.As(err, &ae) && ae.Kind == KindServer && ae.Status == http.StatusInternalServerError && ae.Message == outOfMemoryHint
+	return errors.As(err, &ae) && ae.Kind == KindServer &&
+		(ae.Status == http.StatusInternalServerError || ae.Status == http.StatusServiceUnavailable) &&
+		ae.Message == outOfMemoryHint
 }
 
 // timedOutHint is the hint for a query that ran out of time, in Arc or in

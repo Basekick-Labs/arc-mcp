@@ -151,9 +151,14 @@ func TestUserMessage_OtherFailuresStayGeneric(t *testing.T) {
 }
 
 func TestUserMessage_MemoryAndTimeoutSayWhatToChange(t *testing.T) {
-	oom := UserMessage(arcErrorFrom("query", 500, errBody("arrow query failed: Out of Memory Error: failed to allocate block of 262144 bytes (/tmp/duckdb_spill)")))
-	if !strings.Contains(oom, "ran out of memory") || strings.Contains(oom, "/tmp") {
-		t.Errorf("OOM: %q", oom)
+	for _, status := range []int{http.StatusInternalServerError, http.StatusServiceUnavailable} {
+		err := arcErrorFrom("query", status, errBody("arrow query failed: Out of Memory Error: failed to allocate block of 262144 bytes (/tmp/duckdb_spill)"))
+		if got := UserMessage(err); !strings.Contains(got, "ran out of memory") || strings.Contains(got, "/tmp") {
+			t.Errorf("HTTP %d OOM: %q", status, got)
+		}
+		if !OutOfMemory(err) {
+			t.Errorf("HTTP %d OOM was not classified", status)
+		}
 	}
 	notOOM := UserMessage(arcErrorFrom("query", 500, errBody("arrow query failed: Conversion Error: Could not convert string 'Out of Memory Error' to INT32")))
 	if strings.Contains(notOOM, "ran out of memory") {
