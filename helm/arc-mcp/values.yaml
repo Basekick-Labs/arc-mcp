@@ -49,8 +49,50 @@ arc:
 #   passthrough  each caller's bearer token is its own Arc token, verified
 #                with Arc and sent on every query it makes. Set no arc token
 #                and no http token. Arc must have authentication on.
+#   oauth        callers sign in at your OAuth authorization server; arc-mcp
+#                verifies their JWT access tokens and queries Arc with the
+#                Arc token the mapping file gives each identity (oauth.*
+#                below; docs/oauth.md in the arc-mcp repository). Set no arc
+#                token and no http token. Arc must have authentication on.
 auth:
   mode: static
+
+# auth.mode=oauth only: the chart refuses these values in the other modes.
+oauth:
+  # Required: the authorization server's issuer, exactly as its tokens' iss
+  # (a trailing slash counts). https: the pod fetches its metadata and keys.
+  issuer: ""
+  # Required: arc-mcp's public MCP URL, exactly as clients are configured
+  # with it (https, lowercase host, no default port, no trailing slash). If
+  # its path is not /mcp, your ingress must route it to /mcp, and
+  # /.well-known/oauth-protected-resource<path> to arc-mcp unchanged.
+  resource: ""
+  # The aud value tokens must carry (default: oauth.resource).
+  audience: ""
+  # The authorization server's key set URL (default: discovered from the
+  # issuer's metadata). Set it to pin the keys to one URL.
+  jwksUrl: ""
+  # Scopes every token must carry: one string, space- or comma-separated.
+  # With Keycloak, name the client scope that adds the audience, or clients
+  # never ask for it.
+  scopes: ""
+  # Required: a pre-existing Secret holding the mapping file (each identity's
+  # token subject and the Arc token arc-mcp uses for it). Never inline: it
+  # holds Arc tokens.
+  #   kubectl create secret generic arc-mcp-oauth --from-file=mapping.json=./mapping.json
+  # Mounted as a directory at /etc/arc-mcp/oauth with mode 0440, owned by
+  # root: arc-mcp reads it through podSecurityContext.fsGroup, so keep
+  # fsGroup set. Updates to the Secret reach arc-mcp without a restart.
+  mappingSecretRef:
+    name: ""
+    key: "mapping.json"
+  # Also accept access tokens typed JWT or untyped (Keycloak without the
+  # access.token.header.type.rfc9068 client attribute), when they carry a
+  # scope and nothing that marks an ID token.
+  untypedTokens: false
+  # Fetch the issuer's metadata and keys through the HTTPS_PROXY in extraEnv
+  # (https only).
+  proxyFromEnv: false
 
 # The MCP endpoint (arc-mcp --transport http): Streamable HTTP at /mcp,
 # liveness at /healthz.
@@ -71,15 +113,23 @@ http:
   # Serve HTTPS from a kubernetes.io/tls Secret (tls.crt, tls.key). Otherwise
   # terminate TLS at your ingress: the bearer token travels in every request.
   tlsSecretName: ""
-  # TLS terminates in front of arc-mcp (your ingress). Passthrough needs this
-  # or tlsSecretName: its bearer tokens are callers' Arc credentials.
+  # TLS terminates in front of arc-mcp (your ingress). Passthrough and oauth
+  # need this or tlsSecretName: their bearer tokens are credentials.
   tlsUpstream: false
 
 # Room for queries in flight to finish on shutdown: arc-mcp waits up to
 # 4 x arc.timeout + 5s (125s at the default 30s). Raise it with arc.timeout.
 terminationGracePeriodSeconds: 130
 
+# Kubernetes service links: variables for every Service in the namespace,
+# which arc-mcp does not use. Off, so a Service's name can never look like
+# an arc-mcp setting.
+enableServiceLinks: false
+
 # More arc-mcp flags, and more environment variables for its container.
+# A boolean flag takes its value with "=" ("--allow-any-host=true"):
+# arc-mcp refuses to start with a leftover argument such as a separate
+# "true", which would otherwise end the flags and drop the ones after it.
 extraArgs: []
 extraEnv: []
 

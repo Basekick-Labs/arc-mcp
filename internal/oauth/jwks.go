@@ -76,7 +76,11 @@ func (k key) fits(alg string) bool {
 
 // keySet caches the authorization server's signing keys.
 type keySet struct {
+	// url is the JWKS URL; "" until discovery from issuer finds it.
 	url    string
+	issuer string
+	// fixed: url was configured, never discovered (nor forgotten).
+	fixed  bool
 	client *http.Client
 	now    func() time.Time
 
@@ -225,14 +229,45 @@ type fetchError string
 func (e fetchError) Error() string { return "oauth: key set fetch failed: " + string(e) }
 
 func (s *keySet) get() (map[string]key, error) {
+	// One budget for discovery and the keys, so waiters wait at most
+	// fetchTimeout whatever has to be fetched.
 	ctx, cancel := context.WithTimeout(context.Background(), fetchTimeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.url, nil)
+	s.mu.Lock()
+	u := s.url
+	s.mu.Unlock()
+	if u == "" {
+		found, err := discover(ctx, s.client, s.issuer)
+		if err != nil {
+			return nil, err
+		}
+		s.mu.Lock()
+		s.url, u = found, found
+		s.mu.Unlock()
+	}
+	body, err := fetchBody(ctx, s.client, u, "application/jwk-set+json, application/json")
+	if err != nil {
+		// A discovered URL that is gone is discovered again next time:
+		// the authorization server may have moved its keys.
+		if !s.fixed && err == fetchError("HTTP status 404") {
+			s.mu.Lock()
+			s.url = ""
+			s.mu.Unlock()
+		}
+		return nil, err
+	}
+	return parseKeySet(body)
+}
+
+// fetchBody GETs u: status 200 only, at most maxJWKSBytes. Errors have a
+// fixed cause, never the response.
+func fetchBody(ctx context.Context, client *http.Client, u, accept string) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		return nil, fetchError("bad request")
 	}
-	req.Header.Set("Accept", "application/jwk-set+json, application/json")
-	resp, err := s.client.Do(req)
+	req.Header.Set("Accept", accept)
+	resp, err := client.Do(req)
 	if err != nil {
 		var cv *tls.CertificateVerificationError
 		switch {
@@ -254,7 +289,7 @@ func (s *keySet) get() (map[string]key, error) {
 	if len(body) > maxJWKSBytes {
 		return nil, fetchError("response larger than 1 MiB")
 	}
-	return parseKeySet(body)
+	return body, nil
 }
 
 // rawKey is one JWK's members. Only public members reach go-jose; a key

@@ -14,60 +14,119 @@ import (
 	"testing"
 	"time"
 
-	"github.com/basekick-labs/arc-mcp/internal/arc"
 	"github.com/basekick-labs/arc-mcp/internal/tools"
 )
 
 // Every admin refusal needs admin in --tools; without it, every other input
-// passes, so the default startup cannot reach one.
+// passes, so the default startup cannot reach one. In passthrough and oauth
+// (callerTokens) arc-mcp has no Arc token of its own, so none applies.
 func TestCheckAdminConfig(t *testing.T) {
 	admin := tools.Groups{Admin: true}
+	dataAdmin := tools.Groups{Data: true, Admin: true}
 	for _, tt := range []struct {
-		name        string
-		groups      tools.Groups
-		passthrough bool
-		transport   string
-		httpToken   string
-		insecure    bool
-		want        string // "" = allowed
+		name         string
+		groups       tools.Groups
+		callerTokens bool
+		extension    bool
+		transport    string
+		httpToken    string
+		insecure     bool
+		want         string // "" = allowed
+		wantNot      string
 	}{
-		{"stdio, admin alone", admin, false, "stdio", "", false, ""},
-		{"stdio, admin,enterprise,ops", tools.Groups{Ops: true, Enterprise: true, Admin: true}, false, "stdio", "", false, ""},
-		{"stdio, data and admin", tools.Groups{Data: true, Admin: true}, false, "stdio", "", false, "the data tools would query with it"},
-		{"http, data and admin", tools.Groups{Data: true, Admin: true}, false, "http", "x", false, "the data tools would query with it"},
-		{"http loopback, no inbound token", admin, false, "http", "", false, "Set ARC_MCP_HTTP_TOKEN_FILE"},
-		{"http, --insecure-listen", admin, false, "http", "x", true, "drop --insecure-listen"},
-		{"http, --insecure-listen, no token", admin, false, "http", "", true, "drop --insecure-listen"},
-		{"http, inbound token", admin, false, "http", "x", false, ""},
-		{"passthrough, data and admin", tools.Groups{Data: true, Admin: true}, true, "http", "", false, ""},
+		{"stdio, admin alone", admin, false, false, "stdio", "", false, "", ""},
+		{"stdio, admin,enterprise,ops", tools.Groups{Ops: true, Enterprise: true, Admin: true}, false, false, "stdio", "", false, "", ""},
+		{"stdio, data and admin", dataAdmin, false, false, "stdio", "", false, "the data tools would query with it", ""},
+		{"http, data and admin", dataAdmin, false, false, "http", "x", false, "passthrough or oauth", ""},
+		{"extension, data and admin", dataAdmin, false, true, "stdio", "", false, "without --extension", "passthrough"},
+		{"extension, admin alone", admin, false, true, "stdio", "", false, "", ""},
+		{"http loopback, no inbound token", admin, false, false, "http", "", false, "Set ARC_MCP_HTTP_TOKEN_FILE", ""},
+		{"http, --insecure-listen", admin, false, false, "http", "x", true, "drop --insecure-listen", ""},
+		{"http, --insecure-listen, no token", admin, false, false, "http", "", true, "drop --insecure-listen", ""},
+		{"http, inbound token", admin, false, false, "http", "x", false, "", ""},
+		{"passthrough or oauth, data and admin", dataAdmin, true, false, "http", "", false, "", ""},
+		{"passthrough or oauth, admin, no inbound token", admin, true, false, "http", "", false, "", ""},
 	} {
-		err := checkAdminConfig(tt.groups, tt.passthrough, tt.transport, tt.httpToken, tt.insecure)
+		err := checkAdminConfig(tt.groups, tt.callerTokens, tt.extension, tt.transport, tt.httpToken, tt.insecure)
 		if (tt.want == "") != (err == nil) || err != nil && !strings.Contains(err.Error(), tt.want) {
 			t.Errorf("%s: %v, want %q", tt.name, err, tt.want)
 		}
+		if err != nil && tt.wantNot != "" && strings.Contains(err.Error(), tt.wantNot) {
+			t.Errorf("%s: %v names %q", tt.name, err, tt.wantNot)
+		}
 		off := tt.groups
 		off.Admin = false
-		if err := checkAdminConfig(off, tt.passthrough, tt.transport, tt.httpToken, tt.insecure); err != nil {
+		if err := checkAdminConfig(off, tt.callerTokens, tt.extension, tt.transport, tt.httpToken, tt.insecure); err != nil {
 			t.Errorf("%s without admin: %v", tt.name, err)
 		}
 	}
 }
 
-// Passthrough's verifier knows whether the admin group is served, and
-// forgets a token Arc rejects.
-func TestNewCallerVerifier(t *testing.T) {
-	for _, g := range []tools.Groups{{Data: true}, {Admin: true}, {Data: true, Admin: true}} {
-		client := arc.NewClient("http://127.0.0.1:1", "", time.Second)
-		if v := newCallerVerifier(client, g); v.AdminGroup != g.Admin || !client.Passthrough() {
-			t.Errorf("%s: AdminGroup %v, passthrough %v", g, v.AdminGroup, client.Passthrough())
+// The caller verifier of passthrough and oauth knows whether the admin
+// group is served; static mode has none.
+func TestNewArcClientAdminGroup(t *testing.T) {
+	for _, mode := range []string{"static", "passthrough", "oauth"} {
+		plan, _ := planFor(mode)
+		for _, g := range []tools.Groups{{Data: true}, {Admin: true}, {Data: true, Admin: true}} {
+			client, v := newArcClient(plan, g, "http://127.0.0.1:1", "", time.Second)
+			switch {
+			case mode == "static" && v != nil:
+				t.Errorf("static %s: a caller verifier", g)
+			case mode != "static" && (v == nil || v.AdminGroup != g.Admin || !client.Passthrough()):
+				t.Errorf("%s %s: verifier %v, passthrough %v", mode, g, v, client.Passthrough())
+			}
 		}
+	}
+}
+
+// The admin checks as main runs them in the other modes. Passthrough and
+// oauth pass them, data beside admin included, and stop at the next check
+// (a TLS file that does not exist, oauth settings that are missing), before
+// anything reaches Arc. The Claude Desktop extension's own arguments pin
+// --tools data over an inherited ARC_MCP_TOOLS; by hand, --extension with
+// admin beside data is refused without naming a mode --extension refuses.
+func TestAdminStartupInOtherModes(t *testing.T) {
+	// A fresh slice each time, so no case shares another's backing array.
+	overHTTP := func(more ...string) []string {
+		return append([]string{"--transport", "http", "--listen", "127.0.0.1:0", "--tools", "data,admin"}, more...)
+	}
+	extEnv := []string{"ARC_MCP_EXTENSION=1", "ARC_TOKEN=tok", "ARC_TOKEN_FILE=", "ARC_MCP_TOOLS=admin,data"}
+	for _, tt := range []struct {
+		name      string
+		env       []string
+		args      []string
+		refused   string // "" = not refused (exit other than 2)
+		notInErr  string
+		wantInLog string
+	}{
+		{"passthrough, data and admin", nil, overHTTP("--auth-mode", "passthrough", "--tls-cert", "/nonexistent/c", "--tls-key", "/nonexistent/k"), "/nonexistent/", "--tools admin", ""},
+		{"oauth, data and admin", nil, overHTTP("--auth-mode", "oauth"), "oauth", "--tools admin", ""},
+		{"extension manifest args, ARC_MCP_TOOLS=admin,data inherited", extEnv, []string{"--extension", "--transport", "stdio", "--auth-mode", "static", "--tools", "data", "--insecure=false"}, "", "", "Tool groups: data\n"},
+		{"extension by hand, data and admin", extEnv, []string{"--extension", "--transport", "stdio", "--auth-mode", "static", "--tools", "data,admin", "--insecure=false"}, "without --extension", "passthrough", ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			code, _, stderr := runArcMCPEnv(t, tt.env, tt.args...)
+			last := stderr[strings.LastIndex(strings.TrimSuffix(stderr, "\n"), "\n")+1:]
+			switch {
+			case tt.refused == "" && code == 2:
+				t.Errorf("refused:\n%s", stderr)
+			case tt.refused != "" && (code != 2 || !strings.HasPrefix(last, "Refusing to start: ") || !strings.Contains(last, tt.refused)):
+				t.Errorf("exit %d; want a refusal naming %q:\n%s", code, tt.refused, stderr)
+			case tt.notInErr != "" && strings.Contains(last, tt.notInErr):
+				t.Errorf("the refusal names %q:\n%s", tt.notInErr, stderr)
+			case tt.wantInLog != "" && !strings.Contains(stderr, tt.wantInLog):
+				t.Errorf("log lacks %q:\n%s", tt.wantInLog, stderr)
+			case tt.refused == "" && strings.Contains(stderr, "admin"):
+				t.Errorf("the admin group was reached:\n%s", stderr)
+			}
+		})
 	}
 }
 
 // With an inbound token already set, the --insecure-listen refusal does not
 // ask for one.
 func TestCheckAdminConfig_InsecureListenWithToken(t *testing.T) {
-	err := checkAdminConfig(tools.Groups{Admin: true}, false, "http", "x", true)
+	err := checkAdminConfig(tools.Groups{Admin: true}, false, false, "http", "x", true)
 	if err == nil || strings.Contains(err.Error(), "ARC_MCP_HTTP_TOKEN") {
 		t.Errorf("%v", err)
 	}

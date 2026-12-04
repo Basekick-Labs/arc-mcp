@@ -34,6 +34,9 @@ func tokenFrom(ctx context.Context) string {
 // passthroughState is a passthrough client's extra state.
 type passthroughState struct {
 	onRejected func(token string)
+	// mapped: the tokens are ones arc-mcp maps each caller to (oauth
+	// mode), not ones the callers send.
+	mapped bool
 }
 
 // EnablePassthrough switches the client to passthrough mode: every request
@@ -50,6 +53,15 @@ func (c *Client) EnablePassthrough(onRejected func(token string)) {
 		next = http.DefaultTransport
 	}
 	c.httpClient.Transport = rejectWatcher{next: next, onRejected: onRejected}
+}
+
+// EnableMappedTokens is EnablePassthrough for the oauth mode, where each
+// request's token is the Arc token arc-mcp maps its caller to: the same
+// sending rules, and an Arc 401 is explained as the operator's mapping,
+// not the caller's configuration.
+func (c *Client) EnableMappedTokens(onRejected func(token string)) {
+	c.EnablePassthrough(onRejected)
+	c.passthrough.mapped = true
 }
 
 // Passthrough reports whether the client is in passthrough mode.
