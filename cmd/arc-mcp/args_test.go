@@ -31,9 +31,9 @@ func TestMain(m *testing.M) {
 // neither reach a real Arc nor take a real port.
 func runArcMCP(t *testing.T, args ...string) (code int, stdout, stderr string) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, os.Args[0], args...) // #nosec G204 -- the test binary itself
+	cmd := exec.CommandContext(ctx, os.Args[0], args...)
 	cmd.Env = []string{
 		runMainEnv + "=1",
 		"ARC_URL=http://127.0.0.1:1",
@@ -45,7 +45,7 @@ func runArcMCP(t *testing.T, args ...string) (code int, stdout, stderr string) {
 	cmd.Stdout, cmd.Stderr = &out, &errb
 	err := cmd.Run()
 	if ctx.Err() != nil {
-		t.Fatalf("%q: still running after 20s; stderr:\n%s", args, errb.String())
+		t.Fatalf("%q: still running after 10s; stderr:\n%s", args, errb.String())
 	}
 	var exit *exec.ExitError
 	switch {
@@ -62,7 +62,10 @@ func runArcMCP(t *testing.T, args ...string) (code int, stdout, stderr string) {
 // else: each case below would otherwise start (or refuse for another
 // reason) with the flags after the leftover dropped.
 func TestLeftoverArgumentRefused(t *testing.T) {
-	listen := []string{"--transport", "http", "--listen", "127.0.0.1:0"}
+	// A fresh slice each time, so no case shares another's backing array.
+	listen := func(more ...string) []string {
+		return append([]string{"--transport", "http", "--listen", "127.0.0.1:0"}, more...)
+	}
 	cases := []struct {
 		name     string
 		args     []string
@@ -70,14 +73,14 @@ func TestLeftoverArgumentRefused(t *testing.T) {
 	}{
 		{"static stdio", []string{"--max-rows", "10", "stdio"}, "stdio"},
 		{"static stdio, boolean with a space", []string{"--insecure", "false", "--tools", "data,ops"}, "false"},
-		{"static http", append(listen, "extra"), "extra"},
-		{"passthrough http", append(listen, "--auth-mode", "passthrough", "--allow-any-host", "true", "--tls-upstream"), "true"},
+		{"static http", listen("extra"), "extra"},
+		{"passthrough http", listen("--auth-mode", "passthrough", "--allow-any-host", "true", "--tls-upstream"), "true"},
 		// No issuer, resource or mapping file: the refusal comes before the
 		// oauth settings are checked.
-		{"oauth http", append(listen, "--auth-mode", "oauth", "--oauth-untyped-tokens", "false", "--oauth-scopes", "x"), "false"},
+		{"oauth http", listen("--auth-mode", "oauth", "--oauth-untyped-tokens", "false", "--oauth-scopes", "x"), "false"},
 		{"extension manifest args", []string{"--extension", "--transport", "stdio", "--auth-mode", "static", "--tools", "data", "--insecure=false", "x"}, "x"},
-		{"after --", append(listen, "--", "--tls-cert", "x"), "--tls-cert"},
-		{"empty argument", append(listen, ""), ""},
+		{"after --", listen("--", "--tls-cert", "x"), "--tls-cert"},
+		{"empty argument", listen(""), ""},
 		{"lone dash", []string{"-"}, "-"},
 		{"--version after a leftover", []string{"foo", "--version"}, "foo"},
 	}

@@ -78,9 +78,10 @@ func main() {
 	}
 	// Then, before badEnv and before any file or network access:
 	// --extension with a mode or transport its manifest never passes, then
-	// the extension's environment. When Claude Desktop does not pass the extension's environment
-	// (modelcontextprotocol/mcpb#297), arc-mcp would otherwise fall back to
-	// http://localhost:8000 and whatever token it inherits.
+	// the extension's environment. When Claude Desktop does not pass the
+	// extension's environment (modelcontextprotocol/mcpb#297), arc-mcp
+	// would otherwise fall back to http://localhost:8000 and whatever token
+	// it inherits.
 	if *extension {
 		err := checkExtensionMode(*authMode, *transport)
 		if err == nil {
