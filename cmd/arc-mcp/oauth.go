@@ -60,8 +60,8 @@ func registerOAuthFlags(fs *flag.FlagSet) oauthSettings {
 // checkOAuthUnset refuses oauth settings outside the oauth mode, from a
 // flag or the environment, so OAuth is never silently off. A boolean
 // variable set to false sets nothing (a chart may always render it). Under
-// --extension the manifest pins static mode over stdio, where no OAuth can
-// apply, so nothing is silently off: settings inherited from the
+// --extension, static mode over stdio (checkExtensionMode refuses anything
+// else), no OAuth can apply, so nothing is silently off: settings inherited from the
 // environment Claude Desktop starts from (an oauth arc-mcp run elsewhere on
 // the machine) are named in a warning and ignored, as before oauth existed.
 func checkOAuthUnset(fs *flag.FlagSet, mode string, extension bool) error {
@@ -95,12 +95,15 @@ func checkOAuthUnset(fs *flag.FlagSet, mode string, extension bool) error {
 	return fmt.Errorf("%s is set but --auth-mode is %s: the oauth settings apply only to --auth-mode oauth (set ARC_MCP_AUTH_MODE=oauth, or unset them)", strings.Join(set, ", "), mode)
 }
 
-// checkExtensionMode refuses --extension with any mode but static: the
-// flag is the Claude Desktop extension's, whose manifest runs static mode
-// over stdio. Passthrough and oauth would refuse the ARC_TOKEN the
-// extension check requires, so each refusal would send the user to the
-// other.
-func checkExtensionMode(mode string) error {
+// checkExtensionMode refuses --extension outside what the Claude Desktop
+// extension's manifest runs: static mode over stdio. Passthrough and oauth
+// would refuse the ARC_TOKEN the extension check requires, so each refusal
+// would send the user to the other; and the oauth settings are ignored
+// under --extension (checkOAuthUnset) only because no listener exists.
+func checkExtensionMode(mode, transport string) error {
+	if transport != "stdio" {
+		return fmt.Errorf("--extension is set only by the Claude Desktop extension, which runs over stdio; to serve --transport %s, drop --extension", transport)
+	}
 	if _, known := planFor(mode); mode == "static" || !known {
 		return nil // an unknown mode is refused with the other mode checks
 	}

@@ -74,7 +74,7 @@ func main() {
 	// (modelcontextprotocol/mcpb#297), arc-mcp would otherwise fall back to
 	// http://localhost:8000 and whatever token it inherits.
 	if *extension {
-		err := checkExtensionMode(*authMode)
+		err := checkExtensionMode(*authMode, *transport)
 		if err == nil {
 			err = checkExtensionEnv(os.LookupEnv)
 		}

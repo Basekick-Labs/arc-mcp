@@ -166,13 +166,20 @@ func TestServiceLinksAreNotSettings(t *testing.T) {
 // environment Claude Desktop starts from is ignored with a warning.
 func TestExtensionAndOAuth(t *testing.T) {
 	for _, m := range []string{"static", "Static", "bogus"} {
-		if err := checkExtensionMode(m); err != nil {
+		if err := checkExtensionMode(m, "stdio"); err != nil {
 			t.Errorf("%s: %v (an unknown mode is left to the mode check)", m, err)
 		}
 	}
 	for _, m := range []string{"oauth", "passthrough"} {
-		if err := checkExtensionMode(m); err == nil || !strings.Contains(err.Error(), "drop --extension") {
+		if err := checkExtensionMode(m, "stdio"); err == nil || !strings.Contains(err.Error(), "drop --extension") {
 			t.Errorf("%s: %v", m, err)
+		}
+	}
+	// The oauth settings are ignored under --extension only because there
+	// is no listener: an HTTP transport with --extension is refused.
+	for _, tr := range []string{"http", "HTTP"} {
+		if err := checkExtensionMode("static", tr); err == nil || !strings.Contains(err.Error(), "runs over stdio") {
+			t.Errorf("static over %s: %v", tr, err)
 		}
 	}
 	clearOAuthEnv(t)
