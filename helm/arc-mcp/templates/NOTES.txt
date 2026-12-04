@@ -6,6 +6,21 @@ From inside the cluster:
 
   http{{ if .Values.http.tlsSecretName }}s{{ end }}://{{ include "arc-mcp.fullname" . }}.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.service.port }}/mcp
 
+{{- if eq (toString .Values.auth.mode) "oauth" }}
+{{- $o := .Values.oauth | default dict }}
+
+MCP clients connect to {{ dig "resource" "" $o }} (oauth) and sign users in
+at {{ dig "issuer" "" $o }}; identities are mapped to Arc tokens by Secret
+{{ dig "mappingSecretRef" "name" "" $o }}. A port-forward does not serve
+clients in this mode: tokens are issued for {{ dig "resource" "" $o }}.
+{{- if kindIs "invalid" (dig "fsGroup" nil (.Values.podSecurityContext | default dict)) }}
+
+WARNING: podSecurityContext.fsGroup is unset. The mapping file is mounted
+root's with mode 0440, readable through the pod's fsGroup: without one,
+arc-mcp cannot read it (unless your platform sets an fsGroup itself).
+{{- end }}
+{{- else }}
+
 Or port-forward locally:
 
   kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "arc-mcp.fullname" . }} {{ .Values.service.port }}:{{ .Values.service.port }}
@@ -20,8 +35,9 @@ user's own Arc token as "Authorization: Bearer <token>" (passthrough).
 WARNING: http.insecureListen is set: anyone who can reach the Service queries
 Arc with arc-mcp's Arc token, with no inbound token.
 {{- end }}
+{{- end }}
 
-{{- if and (ne (toString .Values.auth.mode) "passthrough") (not .Values.arc.tokenSecretRef.name) (not .Values.arc.token) }}
+{{- if and (eq (toString .Values.auth.mode) "static") (not .Values.arc.tokenSecretRef.name) (not .Values.arc.token) }}
 
 WARNING: no Arc token is configured. Queries that require authentication will
 fail. Either set arc.token (dev/test only) or arc.tokenSecretRef.name pointing

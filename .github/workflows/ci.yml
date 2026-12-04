@@ -84,7 +84,8 @@ jobs:
 
   release-dry-run:
     # Runs .goreleaser.yml as a snapshot: builds every target, renders the
-    # archives, packages and the Homebrew formula, publishes nothing. Docker,
+    # archives, packages, the Claude Desktop extension and the Homebrew
+    # formula, publishes nothing. Docker,
     # signing and SBOMs are left to the tag build. No secrets are read, so a
     # PR from a fork runs it the same way (the tap token is evaluated only
     # when a release pushes the formula).
@@ -142,10 +143,27 @@ jobs:
           grep -qF 'assert_match version.to_s, shell_output("#{bin}/arc-mcp --version")' "$f"
           tar -xzf "dist/arc-mcp_${v}_linux_amd64.tar.gz" -C "$RUNNER_TEMP" arc-mcp
           test "$("$RUNNER_TEMP/arc-mcp" --version)" = "$v"
+      - name: Check the extension bundle
+        # The bundle the universal binary's hook packed (mcpb/pack.sh): named
+        # with GoReleaser's version, listed in checksums.txt, its manifest
+        # version semver. A snapshot version has no leading zeros, so the
+        # script also packs the same binaries as 26.04.3, a real tag's shape.
+        # The universal binary must not ship as an archive of its own.
+        run: |
+          v=$(jq -r .version dist/metadata.json)
+          b="dist/arc-mcp-$v.mcpb"
+          unzip -Z "$b"
+          test "$(unzip -p "$b" manifest.json | jq -r .version)" = "$v"
+          grep -q "  arc-mcp-$v.mcpb\$" dist/checksums.txt
+          test "$(find dist -maxdepth 1 -type f -name '*darwin_all*' | wc -l)" -eq 0
+          mkdir "$RUNNER_TEMP/tag"
+          sh mcpb/pack.sh dist/arc-mcp-universal_darwin_all/arc-mcp 26.04.3 "$(git log -1 --format=%ct)" "$RUNNER_TEMP/tag"
+          test "$(unzip -p "$RUNNER_TEMP/tag/arc-mcp-26.04.3.mcpb" manifest.json | jq -r .version)" = 26.4.3
       - uses: actions/upload-artifact@v4
         with:
           name: release-dry-run
           path: |
+            dist/*.mcpb
             dist/*.tar.gz
             dist/checksums.txt
             dist/metadata.json
@@ -158,7 +176,7 @@ jobs:
     # from the local archives: Homebrew refuses a formula file outside a tap,
     # so it goes into a throwaway local tap, its URLs rewritten to file://
     # (the sha256s stay valid). Then the formula's own test. The macOS leg
-    # is the only place CI runs the darwin binary GoReleaser builds.
+    # runs the darwin archive's binary.
     name: Formula (${{ matrix.os }})
     needs: release-dry-run
     strategy:
@@ -199,6 +217,71 @@ jobs:
           test "$(arc-mcp --version)" = "$v"
           brew test local/arcmcp-ci/arc-mcp
 
+  extension:
+    # The Claude Desktop extension, unpacked with the mcpb CLI into a path
+    # shaped like the app's (".../Claude Extensions/local.arc-mcp", spaces
+    # included), validated, then started through mcpb's own resolver for
+    # this platform (mcpb/smoke.mjs) against an unreachable Arc at a
+    # non-default URL, with a hostile inherited environment, checking the
+    # running server's own argv; then the refusals --extension makes when the
+    # manifest's environment is lost or partial (mcpb#297). The CLI keeps
+    # the 0755 modes; the app extracts with its own reader and may write
+    # 0600 (mcpb#294), so the macOS 0600 leg is the one that models it. macOS
+    # also checks the universal binary (both slices; Go signs the arm64 one
+    # only); Windows runs the win32 override. npm runs in this job only: no
+    # secrets, read-only token.
+    name: Extension (${{ matrix.os }})
+    needs: release-dry-run
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    env:
+      SMOKE_ARC_URL: http://127.0.0.1:9
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: mcpb
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-dry-run
+          path: dist
+      - name: Install the mcpb CLI
+        # An exact version and no install scripts; its own dependencies float.
+        run: |
+          npm install --prefix "$RUNNER_TEMP/mcpb" --ignore-scripts --no-audit --no-fund @anthropic-ai/mcpb@2.1.2
+          echo "MCPB_PKG=$RUNNER_TEMP/mcpb/node_modules/@anthropic-ai/mcpb" >> "$GITHUB_ENV"
+          echo "EXT=$RUNNER_TEMP/Claude Extensions/local.arc-mcp" >> "$GITHUB_ENV"
+      - name: Unpack and validate
+        # tr: a native jq on Windows may end its output with CRLF.
+        run: |
+          v=$(jq -r .version dist/metadata.json | tr -d '\r')
+          node "$MCPB_PKG/dist/cli/cli.js" unpack "dist/arc-mcp-$v.mcpb" "$EXT"
+          node "$MCPB_PKG/dist/cli/cli.js" validate "$EXT/manifest.json"
+          node "$MCPB_PKG/dist/cli/cli.js" info "dist/arc-mcp-$v.mcpb"
+      - name: Check the universal binary (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          b="$EXT/server/arc-mcp"
+          test -x "$b"
+          lipo "$b" -verify_arch x86_64 arm64
+          codesign -v -a arm64 "$b"
+      - name: Start it as Claude Desktop would
+        run: node mcpb/smoke.mjs "$EXT"
+      - name: Start it from a non-executable file (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          chmod 600 "$EXT/server/arc-mcp"
+          node mcpb/smoke.mjs "$EXT"
+
   helm-lint:
     runs-on: ubuntu-latest
     steps:
@@ -216,6 +299,66 @@ jobs:
           helm template t helm/arc-mcp --set auth.mode=passthrough --set http.tlsUpstream=true --set arc.insecure=true >/dev/null
           if helm template t helm/arc-mcp --set auth.mode=passthrough --set arc.insecure=true >/dev/null 2>&1; then echo "passthrough TLS guard missing"; exit 1; fi
           if helm template t helm/arc-mcp --set auth.mode=passthrough --set http.tlsUpstream=true --set arc.insecure=true --set arc.token=x >/dev/null 2>&1; then echo "passthrough guard missing"; exit 1; fi
+          # auth.mode=oauth: the minimal render, every oauth value at a
+          # non-default (each must reach the env), and each guard with its
+          # own message.
+          oauth=(--set auth.mode=oauth --set oauth.issuer=https://idp.example/realms/arc --set oauth.resource=https://mcp.example/mcp --set oauth.mappingSecretRef.name=map)
+          out=$(helm template t helm/arc-mcp "${oauth[@]}" --set http.tlsUpstream=true --set arc.insecure=true)
+          grep -q 'value: "/etc/arc-mcp/oauth/mapping.json"' <<<"$out"
+          grep -q 'value: "https://idp.example/realms/arc"' <<<"$out"
+          grep -q 'value: "https://mcp.example/mcp"' <<<"$out"
+          grep -q 'secretName: "map"' <<<"$out"
+          grep -q 'name: ARC_MCP_TLS_UPSTREAM' <<<"$out"
+          grep -q 'enableServiceLinks: false' <<<"$out"
+          if grep -Eq 'name: (ARC_TOKEN|ARC_MCP_INSECURE_LISTEN|ARC_MCP_HTTP_TOKEN_FILE|ARC_MCP_OAUTH_AUDIENCE)$' <<<"$out"; then echo "oauth renders a variable it must not"; exit 1; fi
+          out=$(helm template t helm/arc-mcp "${oauth[@]}" --set http.tlsSecretName=tls --set arc.url=https://arc.example \
+            --set oauth.audience=aud-x --set oauth.jwksUrl=https://idp.example/jwks --set oauth.scopes=arc-mcp \
+            --set oauth.mappingSecretRef.key=m.json --set oauth.untypedTokens=true --set oauth.proxyFromEnv=true)
+          for want in 'value: "aud-x"' 'value: "https://idp.example/jwks"' 'value: "arc-mcp"' 'value: "/etc/arc-mcp/oauth/m.json"' 'key: "m.json"' 'name: ARC_MCP_OAUTH_UNTYPED_TOKENS' 'name: ARC_MCP_OAUTH_PROXY_FROM_ENV' 'defaultMode: 0440'; do
+            grep -qF "$want" <<<"$out" || { echo "oauth render lacks: $want"; exit 1; }
+          done
+          for c in 'every request carries an access token|' \
+                   'queries Arc with the Arc token each identity maps to|--set http.tlsUpstream=true --set arc.insecure=true --set arc.token=x' \
+                   'sends the mapped Arc tokens to arc.url|--set http.tlsUpstream=true' \
+                   'needs oauth.issuer|--set http.tlsUpstream=true --set arc.insecure=true --set oauth.issuer=' \
+                   'must be a Secret key|--set http.tlsUpstream=true --set arc.insecure=true --set oauth.mappingSecretRef.key=../x' \
+                   'oauth.jwksUrl must be an https:// URL|--set http.tlsUpstream=true --set arc.insecure=true --set oauth.jwksUrl=http://idp.example/jwks' \
+                   'must not carry a query string or userinfo|--set http.tlsUpstream=true --set arc.insecure=true --set arc.url=http://u:p@arc:8000' \
+                   'must not carry a query string or userinfo|--set http.tlsUpstream=true --set arc.url=https://@arc' \
+                   'queries Arc with the Arc token each identity maps to|--set http.tlsUpstream=true --set arc.insecure=true --set arc.tokenSecretRef.name=t' \
+                   'queries Arc with the Arc token each identity maps to|--set http.tlsUpstream=true --set arc.insecure=true --set http.tokenSecretRef.name=t' \
+                   'queries Arc with the Arc token each identity maps to|--set http.tlsUpstream=true --set arc.insecure=true --set http.insecureListen=true' \
+                   'must be a Secret key|--set http.tlsUpstream=true --set arc.insecure=true --set oauth.mappingSecretRef.key=.' \
+                   'oauth.issuer must be an https:// URL|--set http.tlsUpstream=true --set arc.insecure=true --set oauth.issuer=http://idp.example/realms/arc' \
+                   'oauth.resource must be an https:// URL|--set http.tlsUpstream=true --set arc.insecure=true --set oauth.resource=http://mcp.example/mcp' \
+                   'oauth.scopes is one string|--set http.tlsUpstream=true --set arc.insecure=true --set oauth.scopes={a,b}' \
+                   'needs oauth.issuer|--set http.tlsUpstream=true --set arc.insecure=true --set oauth.resource=' \
+                   'needs oauth.issuer|--set http.tlsUpstream=true --set arc.insecure=true --set oauth.mappingSecretRef.name=' \
+                   'must be a Secret key|--set http.tlsUpstream=true --set arc.insecure=true --set oauth.mappingSecretRef.key=..x' \
+                   'must not carry a query string or userinfo|--set http.tlsUpstream=true --set arc.url=https://arc.example?token=x' \
+                   'oauth.untypedTokens is true or false|--set http.tlsUpstream=true --set arc.insecure=true --set-string oauth.untypedTokens=yes' \
+                   'oauth.proxyFromEnv is true or false|--set http.tlsUpstream=true --set arc.insecure=true --set-string oauth.proxyFromEnv=yes'; do
+            read -ra extra <<<"${c#*|}"
+            if out=$(helm template t helm/arc-mcp "${oauth[@]}" "${extra[@]}" 2>&1); then echo "oauth guard missing: ${c%%|*}"; exit 1; fi
+            grep -qF "${c%%|*}" <<<"$out"
+          done
+          if out=$(helm template t helm/arc-mcp --set http.insecureListen=true --set oauth.issuer=https://idp.example/realms/arc 2>&1); then echo "oauth values outside oauth mode not refused"; exit 1; fi
+          grep -qF 'oauth.issuer set but auth.mode is static' <<<"$out"
+          if out=$(helm template t helm/arc-mcp --set auth.mode=passthrough --set http.tlsUpstream=true --set arc.insecure=true --set oauth.untypedTokens=true 2>&1); then echo "oauth boolean outside oauth mode not refused"; exit 1; fi
+          grep -qF 'oauth.untypedTokens set but auth.mode is passthrough' <<<"$out"
+          if out=$(helm template t helm/arc-mcp --set http.insecureListen=true --set oauth.mappingSecretRef.key=other.json 2>&1); then echo "oauth mapping key outside oauth mode not refused"; exit 1; fi
+          grep -qF 'oauth.mappingSecretRef.key set but auth.mode is static' <<<"$out"
+          if out=$(helm template t helm/arc-mcp --set http.insecureListen=true --set-string oauth.proxyFromEnv=yes 2>&1); then echo "non-boolean oauth flag in static mode not refused"; exit 1; fi
+          grep -qF 'oauth.proxyFromEnv is true or false' <<<"$out"
+          # Values from a chart without the oauth block (helm upgrade
+          # --reuse-values). helm template renders NOTES.txt (a template
+          # error or fail there fails it) but prints none of it; lint reports
+          # a fail in NOTES only as INFO. No step checks NOTES' text.
+          helm template t helm/arc-mcp --set oauth=null --set http.tokenSecretRef.name=tok >/dev/null
+          # enableServiceLinks is off by default; an operator can turn it back on.
+          helm template t helm/arc-mcp "${oauth[@]}" --set http.tlsUpstream=true --set arc.insecure=true --set enableServiceLinks=true | grep -q 'enableServiceLinks: true'
+          helm lint --strict helm/arc-mcp "${oauth[@]}" --set http.tlsUpstream=true --set arc.insecure=true
+          helm lint --strict helm/arc-mcp "${oauth[@]}" --set http.tlsUpstream=true --set arc.insecure=true --set podSecurityContext.fsGroup=null
           helm lint helm/arc-mcp --set http.insecureListen=true
           # The guards must refuse, with their own message: no inbound token,
           # and the removed gateway values.
