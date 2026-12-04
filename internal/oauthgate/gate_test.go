@@ -426,7 +426,8 @@ func TestMetadata(t *testing.T) {
 		_ = json.NewDecoder(resp.Body).Decode(&md)
 		_ = resp.Body.Close()
 		want := `map[authorization_servers:[` + testIssuer + `] bearer_methods_supported:[header] resource:http://127.0.0.1:18122/mcp resource_name:arc-mcp scopes_supported:[arc-mcp]]`
-		if resp.StatusCode != 200 || fmt.Sprint(md) != want || resp.Header.Get("Content-Type") != "application/json" {
+		if resp.StatusCode != 200 || fmt.Sprint(md) != want || resp.Header.Get("Content-Type") != "application/json" ||
+			resp.Header.Get("Access-Control-Allow-Origin") != "*" {
 			t.Errorf("%s: %d %v", p, resp.StatusCode, md)
 		}
 	}
@@ -454,6 +455,16 @@ func TestMetadata(t *testing.T) {
 	_ = resp.Body.Close()
 	if resp.StatusCode != 405 {
 		t.Errorf("POST: %d", resp.StatusCode)
+	}
+	// A browser's preflight for the metadata.
+	req, _ = http.NewRequestWithContext(t.Context(), http.MethodOptions, r.srv.URL+"/.well-known/oauth-protected-resource/mcp", nil)
+	resp, err = r.srv.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != 204 || resp.Header.Get("Access-Control-Allow-Origin") != "*" || resp.Header.Get("Access-Control-Allow-Methods") != "GET, OPTIONS" {
+		t.Errorf("OPTIONS: %d %v", resp.StatusCode, resp.Header)
 	}
 	// Liveness stays open; the old paths still answer 410.
 	for p, status := range map[string]int{"/healthz": 200, "/sse": 410, "/message": 410, "/": 404, "/mcp/x": 404} {

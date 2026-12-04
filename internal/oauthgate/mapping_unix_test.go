@@ -110,3 +110,27 @@ func TestMappingFIFODoesNotBlock(t *testing.T) {
 		t.Error("a FIFO unmapped everyone at once (it is a broken file, not a missing one)")
 	}
 }
+
+// otherOwner is a FileInfo of path whose owner is another uid.
+type otherOwner struct {
+	os.FileInfo
+	uid uint32
+}
+
+func (o otherOwner) Sys() any { return &syscall.Stat_t{Uid: o.uid} }
+
+// The file must belong to this process's user or to root.
+func TestMappingFileOwner(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "m.json")
+	writeMapping(t, path, "s", "t")
+	fi, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	me := uint32(os.Geteuid()) //nolint:gosec // a uid fits
+	for uid, ok := range map[uint32]bool{me: true, 0: true, me + 1: false} {
+		if err := checkFile(path, otherOwner{fi, uid}); (err == nil) != ok {
+			t.Errorf("owner uid %d: err %v, want ok=%v", uid, err, ok)
+		}
+	}
+}
