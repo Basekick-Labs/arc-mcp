@@ -22,7 +22,7 @@ For Claude Desktop, download `arc-mcp-<version>.mcpb` from the [latest release](
 
 The [latest release](https://github.com/basekick-labs/arc-mcp/releases/latest) has:
 
-- archives `arc-mcp_<version>_<os>_<arch>.tar.gz`, `<os>` being `linux` or `darwin` (macOS), for amd64 and arm64, and `arc-mcp_<version>_windows_amd64.zip` for Windows. The macOS binaries are not signed or notarised; on macOS, Homebrew is the simpler route;
+- archives `arc-mcp_<version>_<os>_<arch>.tar.gz`, `<os>` being `linux` or `darwin` (macOS), for amd64 and arm64, and `arc-mcp_<version>_windows_amd64.zip` for Windows. The macOS binaries are not signed with an Apple Developer ID or notarised; on macOS, Homebrew is the simpler route;
 - `.deb` and `.rpm` packages for Linux (amd64, arm64), which install `/usr/bin/arc-mcp`;
 - `arc-mcp-<version>.mcpb`, the Claude Desktop extension;
 - `checksums.txt`, signed with cosign. The release notes show how to verify the signature; then compare the SHA-256 of what you downloaded with its line in `checksums.txt` (`sha256sum`, `shasum -a 256` on macOS, `Get-FileHash` in PowerShell).
