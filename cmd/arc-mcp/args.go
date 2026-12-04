@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/basekick-labs/arc-mcp/internal/arc"
 )
@@ -27,7 +28,8 @@ import (
 //     drop the flags after it.
 //
 // An unknown flag or a malformed one is passed through untouched, so the
-// flag package reports it as before.
+// flag package reports it as before; its error quotes the argument, as it
+// always has.
 
 // stray is an argument that is neither a flag nor a flag's value.
 type stray struct {
@@ -49,16 +51,38 @@ func (s stray) String() string {
 	var d string
 	switch {
 	case s.text == "":
-		d = fmt.Sprintf("argument %d (empty)", s.pos)
+		d = "empty"
 	case s.text == "-" || s.text == "--" || isBoolWord(s.text):
-		d = fmt.Sprintf("argument %d (%q)", s.pos, s.text)
+		d = strconv.Quote(s.text)
 	default:
-		d = fmt.Sprintf("argument %d (not shown)", s.pos)
+		d = "not shown"
 	}
 	if s.after != "" {
-		d += ", after " + s.after + ","
+		d += "; after " + s.after
 	}
-	return d
+	return fmt.Sprintf("argument %d (%s)", s.pos, d)
+}
+
+// flagLike returns the flag a stray names when it is written with
+// something other than ASCII hyphens before the name: an en or em dash, a
+// minus sign or a slash, as text pasted from a document or a chat can
+// carry ("—tls-cert"). Such a flag would otherwise be ignored with a
+// warning, and the server would start without it.
+func flagLike(fs *flag.FlagSet, text string) string {
+	rest, trimmed := text, false
+	for rest != "" {
+		r, size := utf8.DecodeRuneInString(rest)
+		if r != '-' && r != '/' && r != '\u2212' && r != '\uFF0D' && (r < '\u2010' || r > '\u2015') {
+			break
+		}
+		trimmed = trimmed || r != '-'
+		rest = rest[size:]
+	}
+	name, _, _ := strings.Cut(rest, "=")
+	if !trimmed || name == "" || fs.Lookup(name) == nil {
+		return ""
+	}
+	return name
 }
 
 func isBoolWord(s string) bool {
@@ -119,7 +143,9 @@ func walkArgs(fs *flag.FlagSet, args []string) (out []string, strays []stray) {
 				continue
 			}
 			out = append(out, a)
-			if !hasValue {
+			if hasValue {
+				after += " and its value"
+			} else {
 				bare = name
 			}
 			continue
@@ -162,19 +188,28 @@ func checkAllParsed(fs *flag.FlagSet) error {
 }
 
 // checkStrays decides what the strays mean, once the flags are parsed:
+//   - a stray that names a flag written with a dash other than ASCII
+//     hyphens, or a slash ("—tls-cert"), is refused: the flag would be lost;
 //   - a boolean flag given without a value and followed by a word that is
 //     not true or false ("--tls-upstream no", or an empty argument) is
 //     refused: the flag is on, most likely against what was meant. Except
-//     --insecure, which v26.04.2 already read that way: it stays on, with a
-//     warning, so a command line that started then still starts;
+//     --insecure over stdio in static mode, the only place it existed in
+//     v26.04.2, which read it that way: it stays on, with a warning, so a
+//     command line that started then still starts. (--version is no
+//     exception in practice: main answers it before this check, unless a
+//     later --version=false turned it off.);
 //   - in oauth mode any stray is refused: oauth fails closed on a mistake,
 //     and an unquoted "--oauth-scopes mcp:read mcp:write" would leave
 //     mcp:write over and require fewer scopes than meant;
 //   - otherwise each stray is named in a warning and ignored.
-func checkStrays(strays []stray, authMode string) (warnings []string, err error) {
+func checkStrays(fs *flag.FlagSet, strays []stray, transport, authMode string) (warnings []string, err error) {
+	released := transport == "stdio" && authMode == "static"
 	for _, s := range strays {
-		switch s.bareBool {
-		case "", "insecure", "version":
+		if name := flagLike(fs, s.text); name != "" {
+			return nil, fmt.Errorf("%s looks like the flag --%s written with a character other than an ASCII hyphen: write it as --%s", s, name, name)
+		}
+		switch {
+		case s.bareBool == "", s.bareBool == "version", s.bareBool == "insecure" && released:
 		default:
 			return nil, fmt.Errorf("%s is not true or false, so --%s would be on: give the flag its value with = (--%s=true or --%s=false)", s, s.bareBool, s.bareBool, s.bareBool)
 		}
@@ -194,8 +229,9 @@ func checkStrays(strays []stray, authMode string) (warnings []string, err error)
 
 // hideSecretDefaults keeps secrets out of the usage text the flag package
 // prints on a flag error or -h: a flag's default comes from the
-// environment, so --arc-token's would be ARC_TOKEN and --arc-url's could
-// carry userinfo. Only the printed default changes; the values do not.
+// environment, so --arc-token's would be ARC_TOKEN, and a URL's could carry
+// userinfo or a signed query (--arc-url, and the oauth URLs when they are
+// defined). Only the printed default changes; the values do not.
 func hideSecretDefaults(fs *flag.FlagSet) error {
 	tok, u := fs.Lookup("arc-token"), fs.Lookup("arc-url")
 	if tok == nil || u == nil {
@@ -203,5 +239,10 @@ func hideSecretDefaults(fs *flag.FlagSet) error {
 	}
 	tok.DefValue = ""
 	u.DefValue = arc.RedactURL(u.DefValue)
+	for _, name := range []string{"oauth-issuer", "oauth-jwks-url", "oauth-resource", "oauth-audience"} {
+		if f := fs.Lookup(name); f != nil {
+			f.DefValue = arc.RedactURL(f.DefValue)
+		}
+	}
 	return nil
 }

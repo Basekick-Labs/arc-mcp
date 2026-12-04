@@ -74,10 +74,11 @@ func main() {
 		os.Exit(0)
 	}
 	// Before anything else is checked: a stray that may be a misread
-	// boolean value, or any stray in oauth, is refused; others are named.
+	// boolean value or a mistyped flag, or any stray in oauth, is refused;
+	// others are named.
 	var warnings []string
 	if err == nil {
-		warnings, err = checkStrays(strays, *authMode)
+		warnings, err = checkStrays(flag.CommandLine, strays, *transport, *authMode)
 	}
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Refusing to start: %v\n", err)

@@ -73,7 +73,11 @@ Boolean variables take `true`/`false` (or `1`/`0`); any other value is refused a
 
 Every flag also has the environment variable in the table above. The inbound HTTP token has no flag, so it never shows in the process list.
 
-A boolean flag takes its value with `=` (`--insecure=false`) or as the next argument (`--insecure false`); alone, it is `true`. arc-mcp takes flags only: any other argument (a stray word, an empty argument, `--`) is named in a startup warning by its position, not its text, and ignored, and every flag after it still applies. Two cases refuse to start instead: a boolean flag followed by a word that is not `true` or `false` (`--tls-upstream no` would turn it on), except `--insecure`, which stays on with a warning as in earlier releases; and any such argument in oauth mode.
+A boolean flag takes its value with `=` (`--insecure=false`) or as the next argument (`--insecure false`); alone, it is `true`. arc-mcp takes flags only, and every flag applies wherever it sits. Any other argument (a stray word, an empty argument, `-`, `--`) is ignored with a startup warning that gives its position; the warning shows its text only when that is empty, `-`, `--` or a boolean word (`true`, `false`, `1`, ...), so a token pasted by mistake does not reach the logs. (The errors of Go's flag parser itself, for an unknown flag or a bad value, still quote the argument.) arc-mcp refuses to start instead:
+
+- when a boolean flag is followed by a word that is not `true` or `false` (`--tls-upstream no`), since the flag would be on. `--insecure` over stdio in static mode is the exception: earlier releases read `--insecure no` as on, so it still starts that way, with a warning;
+- when such an argument names a flag written with a dash that is not an ASCII hyphen, or a slash (`—tls-cert`, `/tls-cert`), since the flag would be lost;
+- on any such argument in oauth mode.
 
 ### Token hygiene
 

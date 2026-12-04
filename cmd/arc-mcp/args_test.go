@@ -108,26 +108,26 @@ func TestFlagsAfterAStrayApply(t *testing.T) {
 		applied string // the line that proves the later flags applied
 	}{
 		{"stdio, stray word", []string{"--max-rows", "7", "stray", "--timeout", "9s"}, 0,
-			"WARNING: ignoring argument 3 (not shown), after --max-rows and its value,", started},
+			"WARNING: ignoring argument 3 (not shown; after --max-rows and its value): arc-mcp takes flags only; the other flags apply", started},
 		{"stdio, --", []string{"--", "--max-rows", "7", "--timeout", "9s"}, 0,
-			`WARNING: ignoring argument 1 ("--"):`, started},
+			`WARNING: ignoring argument 1 ("--"): `, started},
 		{"stdio, empty argument", []string{"", "--max-rows", "7", "--timeout", "9s"}, 0,
-			"WARNING: ignoring argument 1 (empty):", started},
+			"WARNING: ignoring argument 1 (empty): ", started},
 		{"stdio, lone dash", []string{"--max-rows", "7", "-", "--timeout", "9s"}, 0,
-			`WARNING: ignoring argument 3 ("-"), after --max-rows and its value,`, started},
+			`WARNING: ignoring argument 3 ("-"; after --max-rows and its value): `, started},
 		{"stdio, boolean word after a value flag is a stray", []string{"--max-rows", "7", "true", "--timeout", "9s"}, 0,
-			`WARNING: ignoring argument 3 ("true"), after --max-rows and its value,`, started},
+			`WARNING: ignoring argument 3 ("true"; after --max-rows and its value): `, started},
 		{"stdio, boolean with a space takes its value", []string{"--insecure", "false", "--max-rows", "7", "--timeout", "9s"}, 0,
 			"", started},
 		{"stdio, --insecure followed by a word stays on", []string{"--insecure", "no", "--max-rows", "7", "--timeout", "9s"}, 0,
-			"WARNING: --insecure is on: argument 2 (not shown), after --insecure, is not true or false", started},
+			"WARNING: --insecure is on: argument 2 (not shown; after --insecure) is not true or false", started},
 		{"stdio, --version false", []string{"--version", "false", "--max-rows", "7", "--timeout", "9s"}, 0,
 			"", started},
 		{"http, stray then an invalid flag", listen("stray", "--max-concurrent", "-1"), 2,
-			"WARNING: ignoring argument 5 (not shown), after --listen and its value,",
+			"WARNING: ignoring argument 5 (not shown; after --listen and its value): ",
 			"Refusing to start: --max-concurrent -1 is negative"},
 		{"http, -- then an invalid flag", listen("--", "--max-concurrent", "-1"), 2,
-			`WARNING: ignoring argument 5 ("--"), after --listen and its value,`,
+			`WARNING: ignoring argument 5 ("--"; after --listen and its value): `,
 			"Refusing to start: --max-concurrent -1 is negative"},
 		// The issue's own case: the TLS flags apply (the files do not exist,
 		// so the start is refused on them, as when written with =).
@@ -191,19 +191,34 @@ func TestStrayRefusals(t *testing.T) {
 		want string
 	}{
 		{"--tls-upstream no", listen("--auth-mode", "passthrough", "--tls-upstream", "no"),
-			"Refusing to start: argument 8 (not shown), after --tls-upstream, is not true or false, so --tls-upstream would be on"},
+			"Refusing to start: argument 8 (not shown; after --tls-upstream) is not true or false, so --tls-upstream would be on"},
 		{"--allow-any-host, empty", listen("--allow-any-host", "", "--max-rows", "7"),
-			"Refusing to start: argument 6 (empty), after --allow-any-host, is not true or false, so --allow-any-host would be on"},
+			"Refusing to start: argument 6 (empty; after --allow-any-host) is not true or false, so --allow-any-host would be on"},
 		{"--insecure-listen off", listen("--insecure-listen", "off"),
-			"Refusing to start: argument 6 (not shown), after --insecure-listen, is not true or false"},
+			"Refusing to start: argument 6 (not shown; after --insecure-listen) is not true or false"},
+		// --insecure keeps v26.04.2's reading only where it existed then:
+		// over stdio in static mode. Elsewhere it would loosen a mode that
+		// never shipped that way (passthrough sends callers' tokens).
+		{"--insecure no, passthrough", listen("--auth-mode", "passthrough", "--insecure", "no"),
+			"Refusing to start: argument 8 (not shown; after --insecure) is not true or false, so --insecure would be on"},
+		{"--insecure empty, http static", listen("--insecure", ""),
+			"Refusing to start: argument 6 (empty; after --insecure) is not true or false, so --insecure would be on"},
+		// A flag written with a dash that is not ASCII, or a slash, would be
+		// lost; it is refused, by the flag's name, not the argument's text.
+		{"em dash", []string{"\u2014max-rows", "7"},
+			"Refusing to start: argument 1 (not shown) looks like the flag --max-rows written with a character other than an ASCII hyphen"},
+		{"en dash with a value", listen("\u2013\u2013tls-cert=/x"),
+			"Refusing to start: argument 5 (not shown; after --listen and its value) looks like the flag --tls-cert"},
+		{"slash", []string{"--max-rows", "7", "/insecure"},
+			"Refusing to start: argument 3 (not shown; after --max-rows and its value) looks like the flag --insecure"},
 		{"--extension x", []string{"--extension", "x"},
-			"Refusing to start: argument 2 (not shown), after --extension, is not true or false"},
+			"Refusing to start: argument 2 (not shown; after --extension) is not true or false"},
 		// No issuer, resource or mapping file: the stray is refused before
 		// the oauth settings are checked.
 		{"oauth, scopes split by a space", listen("--auth-mode", "oauth", "--oauth-scopes", "mcp:read", "mcp:write"),
-			"Refusing to start: argument 9 (not shown), after --oauth-scopes and its value, is not a flag, and --auth-mode oauth takes flags only"},
+			"Refusing to start: argument 9 (not shown; after --oauth-scopes and its value) is not a flag, and --auth-mode oauth takes flags only"},
 		{"oauth, --", listen("--auth-mode", "oauth", "--", "--oauth-scopes", "x"),
-			`Refusing to start: argument 7 ("--"), after --auth-mode and its value, is not a flag`},
+			`Refusing to start: argument 7 ("--"; after --auth-mode and its value) is not a flag`},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -242,7 +257,10 @@ func TestVersionFirst(t *testing.T) {
 // or -h hides the token and the URL's userinfo that the defaults come from.
 func TestNoSecretInOutput(t *testing.T) {
 	const tok, pw, strayTok = "sentinel-arc-token-1f2e", "sentinel-pw-9a8b", "sk_sentinel_stray_77"
-	env := []string{"ARC_TOKEN=" + tok, "ARC_URL=http://user:" + pw + "@127.0.0.1:1"}
+	const jwksPW, jwksSig = "sentinel-jwks-pw-31", "sentinel-jwks-sig-42"
+	env := []string{"ARC_TOKEN=" + tok, "ARC_URL=http://user:" + pw + "@127.0.0.1:1",
+		"ARC_MCP_OAUTH_JWKS_URL=https://u:" + jwksPW + "@idp.example/jwks?sig=" + jwksSig,
+		"ARC_MCP_OAUTH_ISSUER=https://u:" + jwksPW + "@idp.example/?sig=" + jwksSig}
 	for _, args := range [][]string{
 		{"--bogus"},
 		{"-h"},
@@ -254,9 +272,10 @@ func TestNoSecretInOutput(t *testing.T) {
 		{"--tls-upstream", strayTok},
 		{"--insecure", strayTok},
 		{"--transport", "http", "--listen", "127.0.0.1:0", "--auth-mode", "oauth", strayTok},
+		{"\u2014" + strayTok},
 	} {
 		code, stdout, stderr := runArcMCPEnv(t, env, args...)
-		for _, s := range []string{tok, pw, strayTok} {
+		for _, s := range []string{tok, pw, strayTok, jwksPW, jwksSig} {
 			if strings.Contains(stdout+stderr, s) {
 				t.Errorf("%q (exit %d): output shows %q\nstderr:\n%s", args, code, s, stderr)
 			}
@@ -300,9 +319,11 @@ func TestWalkArgs(t *testing.T) {
 		// A boolean word is a boolean's value only right after a bare boolean.
 		{[]string{"--s", "--b", "false"}, []string{"--s", "--b"}, []stray{{3, "false", "--s and its value", ""}}},
 		{[]string{"--n", "1", "true"}, []string{"--n", "1"}, []stray{{3, "true", "--n and its value", ""}}},
-		{[]string{"--b=true", "false"}, []string{"--b=true"}, []stray{{2, "false", "--b", ""}}},
+		{[]string{"--b=true", "false"}, []string{"--b=true"}, []stray{{2, "false", "--b and its value", ""}}},
 		{[]string{"--b", "false", "true"}, []string{"--b=false"}, []stray{{3, "true", "--b and its value", ""}}},
 		{[]string{"--b", "--c", "false"}, []string{"--b", "--c=false"}, nil},
+		// A bare boolean followed by another flag: a later stray is not its value.
+		{[]string{"--b", "--n", "1", "x"}, []string{"--b", "--n", "1"}, []stray{{4, "x", "--n and its value", ""}}},
 		// A value flag takes the next argument whatever it is.
 		{[]string{"--s", "--"}, []string{"--s", "--"}, nil},
 		{[]string{"--s", ""}, []string{"--s", ""}, nil},
@@ -416,29 +437,45 @@ func TestCheckAllParsed(t *testing.T) {
 }
 
 func TestCheckStrays(t *testing.T) {
-	if w, err := checkStrays(nil, "oauth"); err != nil || w != nil {
+	fs, _ := testFlagSet()
+	if w, err := checkStrays(fs, nil, "http", "oauth"); err != nil || w != nil {
 		t.Fatalf("no strays: %q %v", w, err)
 	}
 	for _, c := range []struct {
-		s       stray
-		mode    string
-		refused bool
-		want    string
+		s               stray
+		transport, mode string
+		refused         bool
+		want            string
 	}{
-		{stray{2, "secret", "--tls-upstream", "tls-upstream"}, "passthrough", true, "argument 2 (not shown), after --tls-upstream, is not true or false, so --tls-upstream would be on"},
-		{stray{2, "secret", "--insecure", "insecure"}, "static", false, "WARNING: --insecure is on: argument 2 (not shown), after --insecure, is not true or false"},
-		{stray{2, "x", "--version", "version"}, "static", false, "WARNING: ignoring argument 2 (not shown), after --version,"},
-		{stray{1, "x", "", ""}, "static", false, "WARNING: ignoring argument 1 (not shown): arc-mcp takes flags only; the other flags apply"},
-		{stray{1, "x", "", ""}, "passthrough", false, "WARNING: ignoring argument 1 (not shown):"},
-		{stray{1, "x", "", ""}, "oauth", true, "argument 1 (not shown) is not a flag, and --auth-mode oauth takes flags only"},
-		{stray{3, "--", "--b", ""}, "static", false, `WARNING: ignoring argument 3 ("--"), after --b,`},
+		{stray{2, "secret", "--tls-upstream", "tls-upstream"}, "http", "passthrough", true, "argument 2 (not shown; after --tls-upstream) is not true or false, so --tls-upstream would be on"},
+		{stray{2, "secret", "--insecure", "insecure"}, "stdio", "static", false, "WARNING: --insecure is on: argument 2 (not shown; after --insecure) is not true or false; to turn it off, write --insecure=false"},
+		{stray{2, "secret", "--insecure", "insecure"}, "http", "static", true, "argument 2 (not shown; after --insecure) is not true or false, so --insecure would be on"},
+		{stray{2, "secret", "--insecure", "insecure"}, "stdio", "passthrough", true, "argument 2 (not shown; after --insecure) is not true or false"},
+		{stray{2, "x", "--version", "version"}, "stdio", "static", false, "WARNING: ignoring argument 2 (not shown; after --version): "},
+		{stray{1, "x", "", ""}, "stdio", "static", false, "WARNING: ignoring argument 1 (not shown): arc-mcp takes flags only; the other flags apply"},
+		{stray{1, "x", "", ""}, "http", "passthrough", false, "WARNING: ignoring argument 1 (not shown): "},
+		{stray{1, "x", "", ""}, "http", "oauth", true, "argument 1 (not shown) is not a flag, and --auth-mode oauth takes flags only"},
+		{stray{3, "--", "--b", ""}, "stdio", "static", false, `WARNING: ignoring argument 3 ("--"; after --b): `},
+		{stray{1, "\u2014n=3", "", ""}, "stdio", "static", true, "argument 1 (not shown) looks like the flag --n written with a character other than an ASCII hyphen: write it as --n"},
 	} {
-		w, err := checkStrays([]stray{c.s}, c.mode)
+		w, err := checkStrays(fs, []stray{c.s}, c.transport, c.mode)
 		switch {
 		case c.refused && (err == nil || !strings.HasPrefix(err.Error(), c.want)):
-			t.Errorf("%+v %s: got %q %v; want refused %q", c.s, c.mode, w, err, c.want)
+			t.Errorf("%+v %s %s: got %q %v; want refused %q", c.s, c.transport, c.mode, w, err, c.want)
 		case !c.refused && (err != nil || len(w) != 1 || !strings.HasPrefix(w[0], c.want)):
-			t.Errorf("%+v %s: got %q %v; want warning %q", c.s, c.mode, w, err, c.want)
+			t.Errorf("%+v %s %s: got %q %v; want warning %q", c.s, c.transport, c.mode, w, err, c.want)
+		}
+	}
+}
+
+func TestFlagLike(t *testing.T) {
+	fs, _ := testFlagSet()
+	for text, want := range map[string]string{
+		"\u2014n": "n", "\u2013\u2013b": "b", "\u2212s=x": "s", "/b": "b", "\uFF0Dn": "n", "\u2010-n=1": "n",
+		"n": "", "x": "", "-": "", "--": "", "/etc/arc-mcp/tls/tls.crt": "", "\u2014": "", "\u2014z": "", "": "",
+	} {
+		if got := flagLike(fs, text); got != want {
+			t.Errorf("%q: %q, want %q", text, got, want)
 		}
 	}
 }
@@ -446,9 +483,9 @@ func TestCheckStrays(t *testing.T) {
 func TestStrayString(t *testing.T) {
 	for s, want := range map[stray]string{
 		{1, "", "", ""}:                           "argument 1 (empty)",
-		{2, "-", "--b", ""}:                       `argument 2 ("-"), after --b,`,
+		{2, "-", "--b", ""}:                       `argument 2 ("-"; after --b)`,
 		{3, "False", "", ""}:                      `argument 3 ("False")`,
-		{4, "sk_secret", "--n and its value", ""}: "argument 4 (not shown), after --n and its value,",
+		{4, "sk_secret", "--n and its value", ""}: "argument 4 (not shown; after --n and its value)",
 	} {
 		if got := s.String(); got != want {
 			t.Errorf("%+v: %q, want %q", s, got, want)
