@@ -210,8 +210,8 @@ helm install arc-mcp oci://ghcr.io/basekick-labs/charts/arc-mcp \
   (`/etc/arc-mcp/oauth`) with mode `0440`. The files are root's, and
   arc-mcp reads them through the pod's `fsGroup`, so keep
   `podSecurityContext.fsGroup` set. Any group works, as long as nothing
-  else runs in it. Without an fsGroup the file belongs to root's group,
-  and arc-mcp refuses to start ("opening the mapping file: open
+  else runs in it. Without an fsGroup arc-mcp cannot read the file, and
+  refuses to start ("opening the mapping file: open
   /etc/arc-mcp/oauth/mapping.json: permission denied").
 - **Revoking on Kubernetes.** Edit the entry out of the Secret. Deleting the
   Secret does not revoke anything: the running pod keeps the last files it
@@ -236,7 +236,12 @@ helm install arc-mcp oci://ghcr.io/basekick-labs/charts/arc-mcp \
   - an issuer, resource or key set URL that is not https;
   - a plain-http `arc.url` without `arc.insecure`, or one with a query
     string or userinfo;
-  - an `oauth.*` value set while `auth.mode` is not oauth.
+  - an `oauth.*` value set while `auth.mode` is not oauth (the mapping key
+    counts when it is not `mapping.json`, a boolean when it is `true`);
+  - `oauth.untypedTokens` or `oauth.proxyFromEnv` set to anything but
+    `true` or `false`, in any mode;
+  - `oauth.scopes` given as a list, or a mapping key that is not a plain
+    Secret key.
 - **What is left to arc-mcp at pod start:** the resource's exact form, the
   scope syntax, whether Arc enforces authentication, and anything set
   through `extraEnv` or `extraArgs`.

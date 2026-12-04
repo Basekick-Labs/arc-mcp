@@ -14,9 +14,15 @@ gone; fail with the way forward rather than ignore them.
 {{- $oauthMappingKey := dig "mappingSecretRef" "key" "mapping.json" $o | default "mapping.json" }}
 {{- $oauthUntyped := eq (toString (dig "untypedTokens" false $o)) "true" }}
 {{- $oauthProxy := eq (toString (dig "proxyFromEnv" false $o)) "true" }}
+{{- range $k := list "untypedTokens" "proxyFromEnv" }}
+{{- if not (has (toString (dig $k false $o)) (list "true" "false" "<nil>" "")) }}
+{{- fail (printf "oauth.%s is true or false." $k) }}
+{{- end }}
+{{- end }}
 {{- $oauthSet := list }}
 {{- range $k := list "issuer" "resource" "audience" "jwksUrl" "scopes" }}{{ if dig $k "" $o }}{{ $oauthSet = append $oauthSet (printf "oauth.%s" $k) }}{{ end }}{{ end }}
 {{- if $oauthMappingName }}{{ $oauthSet = append $oauthSet "oauth.mappingSecretRef.name" }}{{ end }}
+{{- if ne $oauthMappingKey "mapping.json" }}{{ $oauthSet = append $oauthSet "oauth.mappingSecretRef.key" }}{{ end }}
 {{- if $oauthUntyped }}{{ $oauthSet = append $oauthSet "oauth.untypedTokens" }}{{ end }}
 {{- if $oauthProxy }}{{ $oauthSet = append $oauthSet "oauth.proxyFromEnv" }}{{ end }}
 {{- if and $oauthSet (not $oauth) }}
@@ -56,7 +62,8 @@ gone; fail with the way forward rather than ignore them.
 {{- fail "auth.mode=oauth sends the mapped Arc tokens to arc.url: use an https:// arc.url, or set arc.insecure=true for a plain-HTTP Arc inside the cluster." }}
 {{- end }}
 {{- $arcURL := urlParse (toString .Values.arc.url) }}
-{{- if or $arcURL.query $arcURL.userinfo (regexMatch "^[^/?#]*//[^/?#]*@" (toString .Values.arc.url)) }}
+{{- /* userinfo: any "@" before the path, an empty one ("https://@arc") too */}}
+{{- if or $arcURL.query (regexMatch "^[^/?#]*//[^/?#]*@" (toString .Values.arc.url)) }}
 {{- fail "auth.mode=oauth: arc.url must not carry a query string or userinfo (Arc could read a token from them instead of the mapped one)." }}
 {{- end }}
 {{- range $k := list "issuer" "resource" "jwksUrl" }}
