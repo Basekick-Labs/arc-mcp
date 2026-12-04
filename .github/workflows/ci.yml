@@ -58,7 +58,10 @@ jobs:
       security-events: write   # needed for SARIF upload to code scanning
     steps:
       - uses: actions/checkout@v4
-      - uses: securego/gosec@master
+      # Pinned to the commit whose action.yml runs gosec 2.30.0 by image digest
+      # (the v2.30.0 tag's action.yml still runs 2.29.0). master would let
+      # an upstream push change what runs here with security-events: write.
+      - uses: securego/gosec@4504603eddc5a91a7b7713932d6d1d3792126103 # 2.30.0
         with:
           args: '-no-fail -fmt sarif -out gosec.sarif ./...'
       - uses: github/codeql-action/upload-sarif@v3
