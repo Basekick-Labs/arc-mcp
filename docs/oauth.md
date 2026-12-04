@@ -33,10 +33,12 @@ access token.
 
 | Check | Refused with |
 |---|---|
-| Any `Authorization` header with the `Bearer` scheme | 401, a challenge without an error |
-| The authorization server's keys can be fetched (needed for the next check) | 503 with `Retry-After` |
-| A signature from a key in the authorization server's key set (RS, PS and ES 256/384/512, EdDSA; never `none` or HMAC). A token whose header carries its own key (`jwk`, `jku`, `x5u`, `x5c`) is refused before anything else. | 401 `invalid_token` |
-| `iss` exactly `--oauth-issuer`. `aud` contains `--oauth-audience`. `exp` present and not past. `nbf` and `iat` not in the future. `sub` present. (The time checks allow 60 seconds of clock skew.) | 401 `invalid_token` |
+| An `Authorization` header with the `Bearer` scheme | 401, a challenge without an error |
+| The token's form and header: an allowed algorithm (RS, PS and ES 256/384/512, EdDSA; never `none` or HMAC), and no key of its own in the header (`jwk`, `jku`, `x5u`, `x5c`) | 401 `invalid_token` |
+| `iss` exactly `--oauth-issuer` (read before any key is fetched, so another issuer's token never triggers a fetch) | 401 `invalid_token` |
+| The authorization server's keys can be fetched | 503 with `Retry-After` |
+| A valid signature from the key the token names (`kid`) | 401 `invalid_token` |
+| `aud` contains `--oauth-audience`. `exp` present and not past. `nbf` and `iat` not in the future. `sub` present. (The time checks allow 60 seconds of clock skew.) | 401 `invalid_token` |
 | The token is an access token: header `typ` `at+jwt` (RFC 9068), unless `--oauth-untyped-tokens` is set | 401 `invalid_token` |
 | Every scope in `--oauth-scopes` granted | 403 `insufficient_scope` |
 | The `sub` is in the mapping file | 403 ("signed in, but this identity has no Arc access on this server") |
@@ -70,7 +72,8 @@ reason as `auth=<reason>`, for example `auth=unmapped` or
   - Clients compare it with the URL they were given, so give them exactly
     this URL.
 - **The issuer and a set JWKS URL** must be https, or http to a loopback
-  address. arc-mcp must reach them over https from where it runs.
+  address (for local trials). In a deployment, arc-mcp must reach them over
+  https from where it runs; the Helm chart accepts https only.
 - **arc-mcp refuses to start in oauth mode** in these cases:
   - with stdio;
   - with an Arc token of its own (`ARC_TOKEN`, `ARC_TOKEN_FILE`,
@@ -89,9 +92,16 @@ reason as `auth=<reason>`, for example `auth=unmapped` or
   - The Arc URL must be `https://`, a loopback address, or allowed with
     `--insecure`.
 - **In the other modes**, any oauth setting stops the start, so OAuth is never
-  silently off. An empty variable, or a boolean set to `false`, is ignored.
-- **The effective settings are logged** at startup, on one line starting
-  `oauth: issuer …`, together with the metadata URL.
+  silently off. Three exceptions:
+  - An empty variable, or a boolean set to `false`, is ignored.
+  - Names shaped like Kubernetes service-link variables
+    (`…_SERVICE_HOST`, `…_PORT`, `…_PORT_8080_TCP` and so on) are not
+    settings, and are ignored in every mode.
+  - Under `--extension` (the Claude Desktop extension, static mode over
+    stdio only), an inherited oauth setting is named in a warning and
+    ignored.
+- **The effective settings are logged** at startup, on two lines: one
+  starting `oauth: issuer …`, and one with the metadata URL.
 
 ## The mapping file
 
@@ -133,7 +143,8 @@ reason as `auth=<reason>`, for example `auth=unmapped` or
   - A broken file keeps the last good mapping for at most one hour, with an
     error logged at every check. After that hour, nobody is mapped until the
     file is fixed.
-  - Errors name a cause and a position in the file, never its content.
+  - Errors name a fixed cause (and a position, where there is one), never
+    the file's content.
 - **Revocation.**
 
 | To revoke | Do this | Takes effect |
@@ -200,12 +211,13 @@ helm install arc-mcp oci://ghcr.io/basekick-labs/charts/arc-mcp \
   arc-mcp reads them through the pod's `fsGroup`, so keep
   `podSecurityContext.fsGroup` set. Any group works, as long as nothing
   else runs in it. Without an fsGroup the file belongs to root's group,
-  and arc-mcp refuses to start ("opening the mapping file: permission
-  denied").
+  and arc-mcp refuses to start ("opening the mapping file: open
+  /etc/arc-mcp/oauth/mapping.json: permission denied").
 - **Revoking on Kubernetes.** Edit the entry out of the Secret. Deleting the
   Secret does not revoke anything: the running pod keeps the last files it
-  received (in our test, still there three minutes later), and arc-mcp
-  keeps using them.
+  received (in our test, still there three minutes after the delete), and
+  arc-mcp keeps using them. A pod that starts while the Secret, or its key,
+  is missing does not start at all: Kubernetes cannot mount the volume.
 - **Updating the mapping.** Edit the Secret. The change reaches the pod
   when the kubelet next syncs it, and arc-mcp's next 30-second check picks
   it up. No restart is needed. In our test, the kubelet replaced the file 33

@@ -195,6 +195,8 @@ With the Helm chart, the `gateway.*` values are gone and the chart refuses to re
 
 One of `http.tokenSecretRef.name` and `http.insecureListen` is required. Probes use `/healthz`.
 
+The chart sets `enableServiceLinks: false` in every mode, including on existing installs at upgrade: Kubernetes then stops putting the namespace's `<SERVICE>_SERVICE_HOST`/`_PORT` variables into the arc-mcp pod. arc-mcp does not read them. If an `extraEnv` value (as `$(NAME)`) or a sidecar injected into the pod relies on them, set `enableServiceLinks=true`.
+
 ## Docker Compose (quick-start)
 
 The fastest way to evaluate arc-mcp is with Docker Compose — it brings up Arc and arc-mcp together, serving MCP over Streamable HTTP for remote LLM clients:

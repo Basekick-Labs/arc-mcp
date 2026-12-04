@@ -43,8 +43,11 @@ gone; fail with the way forward rather than ignore them.
 {{- if or (not (dig "issuer" "" $o)) (not (dig "resource" "" $o)) (not $oauthMappingName) }}
 {{- fail "auth.mode=oauth needs oauth.issuer (the authorization server's issuer), oauth.resource (arc-mcp's public MCP URL) and oauth.mappingSecretRef.name (a Secret holding the mapping file)." }}
 {{- end }}
-{{- if or (not (regexMatch "^[-._a-zA-Z0-9]+$" $oauthMappingKey)) (hasPrefix ".." $oauthMappingKey) }}
-{{- fail "oauth.mappingSecretRef.key must be a Secret key: letters, digits, '-', '_' and '.', not starting with '..'." }}
+{{- if or (not (regexMatch "^[-._a-zA-Z0-9]+$" $oauthMappingKey)) (hasPrefix ".." $oauthMappingKey) (eq $oauthMappingKey ".") }}
+{{- fail "oauth.mappingSecretRef.key must be a Secret key: letters, digits, '-', '_' and '.', not '.' and not starting with '..'." }}
+{{- end }}
+{{- if and (dig "scopes" "" $o) (not (kindIs "string" (dig "scopes" "" $o))) }}
+{{- fail "oauth.scopes is one string, scopes separated by spaces or commas (for example \"arc-mcp\"), not a list." }}
 {{- end }}
 {{- if and (not .Values.http.tlsSecretName) (not $tlsUpstream) }}
 {{- fail "auth.mode=oauth: every request carries an access token, so serve TLS (http.tlsSecretName) or set http.tlsUpstream=true when your ingress terminates TLS." }}
@@ -53,7 +56,7 @@ gone; fail with the way forward rather than ignore them.
 {{- fail "auth.mode=oauth sends the mapped Arc tokens to arc.url: use an https:// arc.url, or set arc.insecure=true for a plain-HTTP Arc inside the cluster." }}
 {{- end }}
 {{- $arcURL := urlParse (toString .Values.arc.url) }}
-{{- if or $arcURL.query $arcURL.userinfo }}
+{{- if or $arcURL.query $arcURL.userinfo (regexMatch "^[^/?#]*//[^/?#]*@" (toString .Values.arc.url)) }}
 {{- fail "auth.mode=oauth: arc.url must not carry a query string or userinfo (Arc could read a token from them instead of the mapped one)." }}
 {{- end }}
 {{- range $k := list "issuer" "resource" "jwksUrl" }}
@@ -253,11 +256,11 @@ spec:
                files are root's and readable through the pod's fsGroup. */}}
         - name: oauth-mapping
           secret:
-            secretName: {{ $oauthMappingName }}
+            secretName: {{ $oauthMappingName | quote }}
             defaultMode: 0440
             items:
-              - key: {{ $oauthMappingKey }}
-                path: {{ $oauthMappingKey }}
+              - key: {{ $oauthMappingKey | quote }}
+                path: {{ $oauthMappingKey | quote }}
         {{- end }}
       {{- end }}
       {{- with .Values.nodeSelector }}
