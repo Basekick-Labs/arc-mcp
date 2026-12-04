@@ -123,6 +123,74 @@ func TestAdminStartupInOtherModes(t *testing.T) {
 	}
 }
 
+// A tool-group list split by a space is a stray (main's args.go): the
+// groups are what --tools names up to the space, so a stray can only leave
+// admin out, never add it or data beside it, and the admin checks then see
+// those groups. The groups line is compared whole. In oauth any stray is
+// refused before the groups are read.
+func TestAdminGroupWithAStray(t *testing.T) {
+	listen := func(more ...string) []string {
+		return append([]string{"--transport", "http", "--listen", "127.0.0.1:0"}, more...)
+	}
+	tls := []string{"--tls-cert", "/nonexistent/c", "--tls-key", "/nonexistent/k"}
+	const together = "WARNING: --tools serves data and admin together"
+	for _, tt := range []struct {
+		name     string
+		args     []string
+		code     int
+		warning  string // "" for none
+		groups   string // the whole line; "" when none is logged
+		last     string // a line starting with this
+		together bool   // the admin-with-data warning
+	}{
+		{"stdio, split list", []string{"--tools", "admin", "enterprise", "--max-rows", "7", "--timeout", "9s"}, 0,
+			"WARNING: ignoring argument 3 (not shown; after --tools and its value): ", "Tool groups: admin",
+			"arc-mcp server starting (max-rows=7, timeout=9s)", false},
+		{"http static, split list", listen("--tools", "admin", "enterprise"), 2,
+			"WARNING: ignoring argument 7 (not shown; after --tools and its value): ", "Tool groups: admin",
+			"Refusing to start: --tools admin needs an admin Arc token: over HTTP every client of the endpoint would act with it", false},
+		{"stdio, last --tools wins past a stray", []string{"--tools", "admin", "x", "--tools", "data,admin"}, 2,
+			"WARNING: ignoring argument 3 (not shown; after --tools and its value): ", "Tool groups: data,admin",
+			"Refusing to start: --tools admin needs an admin Arc token: the data tools would query with it", false},
+		{"passthrough, split list", listen(append([]string{"--auth-mode", "passthrough", "--tools", "data", "admin"}, tls...)...), 2,
+			"WARNING: ignoring argument 9 (not shown; after --tools and its value): ", "Tool groups: data",
+			"Refusing to start: loading the TLS certificate: open /nonexistent/c", false},
+		{"passthrough, comma list", listen(append([]string{"--auth-mode", "passthrough", "--tools", "data,admin"}, tls...)...), 2,
+			"", "Tool groups: data,admin",
+			"Refusing to start: loading the TLS certificate: open /nonexistent/c", true},
+		{"oauth, split list", listen("--auth-mode", "oauth", "--tools", "data", "admin"), 2,
+			"", "",
+			"Refusing to start: argument 9 (not shown; after --tools and its value) is not a flag, and --auth-mode oauth takes flags only", false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			code, _, stderr := runArcMCP(t, tt.args...)
+			lines := stderrLines(stderr)
+			groups := -1
+			for i, l := range lines {
+				if strings.HasPrefix(l, "Tool groups: ") {
+					if l != tt.groups {
+						t.Fatalf("%q, want %q\nstderr:\n%s", l, tt.groups, stderr)
+					}
+					groups = i
+				}
+			}
+			if last := indexOf(lines, tt.last); code != tt.code || (groups < 0) != (tt.groups == "") || last < 0 || last < groups {
+				t.Fatalf("exit %d, want %d, %q and then a line starting %q\nstderr:\n%s", code, tt.code, tt.groups, tt.last, stderr)
+			}
+			if got := indexOf(lines, together) >= 0; got != tt.together {
+				t.Fatalf("admin-with-data warning %v, want %v\nstderr:\n%s", got, tt.together, stderr)
+			}
+			warned := indexOf(lines, "WARNING: ignoring")
+			switch {
+			case tt.warning == "" && warned >= 0:
+				t.Fatalf("unexpected warning %q\nstderr:\n%s", lines[warned], stderr)
+			case tt.warning != "" && (warned < 0 || !strings.HasPrefix(lines[warned], tt.warning) || warned > groups):
+				t.Fatalf("want a line starting %q before %q\nstderr:\n%s", tt.warning, tt.groups, stderr)
+			}
+		})
+	}
+}
+
 // With an inbound token already set, the --insecure-listen refusal does not
 // ask for one.
 func TestCheckAdminConfig_InsecureListenWithToken(t *testing.T) {
