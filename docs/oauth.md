@@ -128,7 +128,8 @@ reason as `auth=<reason>`, for example `auth=unmapped` or
   On Windows these checks do not apply: restrict the file's ACL yourself.
 - **Reload.** arc-mcp re-reads the file when its content changes (checked
   every 30 seconds) and on `SIGHUP`.
-  - A deleted file maps nobody from the next check on.
+  - A deleted file maps nobody from the next check on. (On Kubernetes,
+    deleting the Secret does not delete the file: see [Kubernetes](#kubernetes-helm-chart).)
   - A broken file keeps the last good mapping for at most one hour, with an
     error logged at every check. After that hour, nobody is mapped until the
     file is fixed.
@@ -197,7 +198,14 @@ helm install arc-mcp oci://ghcr.io/basekick-labs/charts/arc-mcp \
 - **How the chart mounts the mapping.** It mounts the Secret as a directory
   (`/etc/arc-mcp/oauth`) with mode `0440`. The files are root's, and
   arc-mcp reads them through the pod's `fsGroup`, so keep
-  `podSecurityContext.fsGroup` set.
+  `podSecurityContext.fsGroup` set. Any group works, as long as nothing
+  else runs in it. Without an fsGroup the file belongs to root's group,
+  and arc-mcp refuses to start ("opening the mapping file: permission
+  denied").
+- **Revoking on Kubernetes.** Edit the entry out of the Secret. Deleting the
+  Secret does not revoke anything: the running pod keeps the last files it
+  received (in our test, still there three minutes later), and arc-mcp
+  keeps using them.
 - **Updating the mapping.** Edit the Secret. The change reaches the pod
   when the kubelet next syncs it, and arc-mcp's next 30-second check picks
   it up. No restart is needed. In our test, the kubelet replaced the file 33
@@ -288,7 +296,9 @@ What matters, and why:
     in its metadata.
   - Without the setting, the client never asks for the scope. Its tokens
     then lack the audience, and every request gets
-    `invalid_token:wrong_audience`.
+    `invalid_token:wrong_audience`. In our test, the client also sent the
+    RFC 8707 `resource` parameter, and Keycloak still did not add the
+    audience from it.
 - **`access.token.header.type.rfc9068`** makes Keycloak type its access
   tokens `at+jwt`. Without it, access tokens and ID tokens both carry the
   header `typ: JWT`, and arc-mcp refuses them unless `--oauth-untyped-tokens`
