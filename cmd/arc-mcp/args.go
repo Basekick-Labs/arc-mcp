@@ -111,11 +111,13 @@ type badFlag struct {
 }
 
 // flagShaped matches what is shown of a bad flag: one or two hyphens and
-// a short lowercase name (the longest flag arc-mcp defines has 20
-// characters), the shape of a mistyped flag. An Arc token does not fit it,
-// being 44 characters; anything else is described by its length only. A
-// value after "=" is never shown. A short lowercase secret would fit.
-var flagShaped = regexp.MustCompile(`^--?[a-z][a-z0-9-]{0,30}$`)
+// a short lowercase name, the shape of a mistyped flag. It matches at most
+// 28 characters: room for a mistyped name longer than the longest flag
+// arc-mcp defines (20 characters), and fewer than any Arc token, minted
+// (44) or chosen through ARC_AUTH_BOOTSTRAP_TOKEN (32 or more). Anything
+// else is described by its length only. A value after "=" is never shown.
+// A shorter lowercase secret of another kind would fit.
+var flagShaped = regexp.MustCompile(`^--?[a-z][a-z0-9-]{0,25}$`)
 
 func (b badFlag) Error() string {
 	name, _, hasValue := strings.Cut(b.text, "=")

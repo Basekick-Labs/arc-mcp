@@ -257,6 +257,7 @@ func TestVersionFirst(t *testing.T) {
 // or -h hides the token and the URL's userinfo that the defaults come from.
 func TestNoSecretInOutput(t *testing.T) {
 	const tok, pw, strayTok = "sentinel-arc-token-1f2e", "sentinel-pw-9a8b", "sk_sentinel_stray_77"
+	bootTok := "sentinelboot" + strings.Repeat("q", 19) // 31 lowercase letters
 	const jwksPW, jwksSig = "sentinel-jwks-pw-31", "sentinel-jwks-sig-42"
 	env := []string{"ARC_TOKEN=" + tok, "ARC_URL=http://user:" + pw + "@127.0.0.1:1",
 		"ARC_MCP_OAUTH_JWKS_URL=https://u:" + jwksPW + "@idp.example/jwks?sig=" + jwksSig,
@@ -281,9 +282,13 @@ func TestNoSecretInOutput(t *testing.T) {
 		{"stray", "-" + strayTok + "=x"},
 		{"---" + strayTok},
 		{"--max-row=" + strayTok},
+		// The shortest token Arc accepts (a 32-character bootstrap token),
+		// all lowercase, behind "-", before and after a stray.
+		{"-" + bootTok, "--max-rows", "7"},
+		{"stray", "-" + bootTok},
 	} {
 		code, stdout, stderr := runArcMCPEnv(t, env, args...)
-		for _, s := range []string{tok, pw, strayTok, jwksPW, jwksSig} {
+		for _, s := range []string{tok, pw, strayTok, bootTok, jwksPW, jwksSig} {
 			if strings.Contains(stdout+stderr, s) {
 				t.Errorf("%q (exit %d): output shows %q\nstderr:\n%s", args, code, s, stderr)
 			}
@@ -558,16 +563,19 @@ func TestBadFlagRefused(t *testing.T) {
 }
 
 func TestBadFlagError(t *testing.T) {
-	long := "-" + strings.Repeat("a", 32) // one past the shape's length
+	long := "--" + strings.Repeat("a", 27) // 29 characters, one past the shape's length
+	boot := "-" + strings.Repeat("a", 31)  // the shortest bootstrap token Arc accepts, behind "-"
 	for b, want := range map[badFlag]string{
-		{1, "--max-row", false, ""}:    `argument 1 ("--max-row") is not a flag arc-mcp knows; -h lists them`,
-		{2, "-x=secret", false, "--b"}: `argument 2 ("-x=…"; after --b) is not a flag arc-mcp knows; -h lists them`,
-		{3, "-AbC", false, ""}:         "argument 3 (not shown: 4 characters) is not a flag arc-mcp knows; -h lists them",
-		{4, "-a_b", false, ""}:         "argument 4 (not shown: 4 characters) is not a flag arc-mcp knows; -h lists them",
-		{5, long, false, ""}:           "argument 5 (not shown: 33 characters) is not a flag arc-mcp knows; -h lists them",
-		{6, "-" + long[2:], false, ""}: `argument 6 ("-` + long[2:] + `") is not a flag arc-mcp knows; -h lists them`,
-		{7, "---x", true, ""}:          "argument 7 (not shown: 4 characters) is not a valid flag: a flag starts with one or two hyphens and a name",
-		{8, "--\u2014x", false, ""}:    "argument 8 (not shown: 4 characters) is not a flag arc-mcp knows; -h lists them",
+		{1, "--max-row", false, ""}:          `argument 1 ("--max-row") is not a flag arc-mcp knows; -h lists them`,
+		{2, "-x=secret", false, "--b"}:       `argument 2 ("-x=…"; after --b) is not a flag arc-mcp knows; -h lists them`,
+		{3, "-AbC", false, ""}:               "argument 3 (not shown: 4 characters) is not a flag arc-mcp knows; -h lists them",
+		{4, "-a_b", false, ""}:               "argument 4 (not shown: 4 characters) is not a flag arc-mcp knows; -h lists them",
+		{5, long, false, ""}:                 "argument 5 (not shown: 29 characters) is not a flag arc-mcp knows; -h lists them",
+		{6, long[:len(long)-1], false, ""}:   `argument 6 ("` + long[:len(long)-1] + `") is not a flag arc-mcp knows; -h lists them`,
+		{9, boot, false, ""}:                 "argument 9 (not shown: 32 characters) is not a flag arc-mcp knows; -h lists them",
+		{10, "-" + long[2:], false, "stray"}: "argument 10 (not shown: 28 characters; after stray) is not a flag arc-mcp knows; -h lists them",
+		{7, "---x", true, ""}:                "argument 7 (not shown: 4 characters) is not a valid flag: a flag starts with one or two hyphens and a name",
+		{8, "--\u2014x", false, ""}:          "argument 8 (not shown: 4 characters) is not a flag arc-mcp knows; -h lists them",
 	} {
 		if got := b.Error(); got != want {
 			t.Errorf("%+v: %q, want %q", b, got, want)
