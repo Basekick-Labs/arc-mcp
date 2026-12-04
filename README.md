@@ -6,11 +6,36 @@ Connect any MCP-compatible assistant (Claude, Cursor, and others) to your Arc in
 
 ## Installation
 
+### Homebrew (macOS and Linux)
+
+```bash
+brew install basekick-labs/tap/arc-mcp
+```
+
+Use the full name as shown. If you already have the `basekick-labs/tap` tap (for Arc or arcli), run `brew update` first so Homebrew sees the arc-mcp formula. Update later with `brew upgrade basekick-labs/tap/arc-mcp`. The binary lands in `$(brew --prefix)/bin`: `/opt/homebrew/bin` on Apple silicon, `/usr/local/bin` on Intel Macs, `/home/linuxbrew/.linuxbrew/bin` on Linux.
+
+**Claude Desktop on macOS or Windows** needs no separate install: download the desktop extension and open it, see [Claude Desktop](#claude-desktop).
+
+### Release downloads
+
+Each [release](https://github.com/basekick-labs/arc-mcp/releases/latest) has:
+
+- archives `arc-mcp_<version>_<os>_<arch>.tar.gz` for Linux and macOS (amd64, arm64), and `arc-mcp_<version>_windows_amd64.zip` for Windows;
+- `.deb` and `.rpm` packages for Linux (amd64, arm64), which install `/usr/bin/arc-mcp`;
+- `arc-mcp-<version>.mcpb`, the Claude Desktop extension (see [Claude Desktop](#claude-desktop));
+- `checksums.txt`, signed with cosign. The release notes show how to verify the signature; then check what you downloaded with `sha256sum --ignore-missing -c checksums.txt`.
+
+`arc-mcp-<version>.tgz` is the Helm chart (`helm/arc-mcp`), not the binary.
+
+### Go
+
 ```bash
 go install github.com/basekick-labs/arc-mcp/cmd/arc-mcp@latest
 ```
 
-Or build from source:
+This builds the latest commit on `main`, not a release, and `arc-mcp --version` prints `dev`.
+
+### From source
 
 ```bash
 git clone https://github.com/basekick-labs/arc-mcp.git
@@ -210,17 +235,25 @@ mkdir -p ~/.config/arc-mcp
 # paste the token, press Enter, then Ctrl-D
 ```
 
-Use absolute paths in the configs below (`/Users/you/...`, not `~`): clients start arc-mcp without a shell, so `~` is not expanded, and desktop apps may not see your shell's `PATH` either. `which arc-mcp` (`where arc-mcp` on Windows) prints the path to put in `command`; `go install` puts it in `$(go env GOPATH)/bin`, usually `~/go/bin`.
+Use absolute paths in the configs below (`/Users/you/...`, not `~`): clients start arc-mcp without a shell, so `~` is not expanded, and desktop apps may not see your shell's `PATH` either. `which arc-mcp` (`where arc-mcp` on Windows) prints the path to put in `command`: Homebrew puts it in `$(brew --prefix)/bin` (see [Homebrew](#homebrew-macos-and-linux)), the `.deb` and `.rpm` packages in `/usr/bin`, and `go install` in `$(go env GOPATH)/bin`, usually `~/go/bin`. The examples write it as `/absolute/path/to/arc-mcp`.
 
 ### Claude Desktop
 
-Add to `~/Library/Application Support/Claude/claude_desktop_config.json` (macOS), `%APPDATA%\Claude\claude_desktop_config.json` (Windows) or `~/.config/Claude/claude_desktop_config.json` (Linux), then restart Claude Desktop. On Windows, `command` ends in `arc-mcp.exe`, and each backslash in a path is written `\\` in JSON:
+**Desktop extension (macOS and Windows).** Download `arc-mcp-<version>.mcpb` from the [latest release](https://github.com/basekick-labs/arc-mcp/releases/latest) and open it with Claude Desktop (double-click it, or install it from Claude Desktop's extension settings). It brings its own arc-mcp, so nothing else needs installing: one file for macOS (Apple silicon and Intel) and Windows (x64 build).
+
+- Claude Desktop asks for your **Arc URL** (`http://localhost:8000` when left empty) and an **Arc token**. Use a read-only token (see [Token hygiene](#token-hygiene)). The token field is marked sensitive, and arc-mcp receives the URL and the token in its environment, never on its command line.
+- Plain `http://` works only for exactly `localhost` or a loopback IP (`127.0.0.1`, `::1`). Any other Arc, including this machine under another name, needs `https://` with a certificate your operating system trusts; otherwise arc-mcp refuses to send the token and the server fails to start. The extension has no switch for plaintext HTTP: for that, use the manual configuration below with `ARC_MCP_INSECURE=true`, knowing the token then travels in cleartext.
+- The extension serves the data tools only. For the other tool groups or options, use the manual configuration.
+- If a change to the URL or the token in the extension's settings does not take effect, quit and reopen Claude Desktop.
+- If you configured arc-mcp by hand before, remove that `arc` entry from `claude_desktop_config.json`, or Claude Desktop runs two Arc servers.
+
+**Manual configuration** (Linux, or for options the extension does not offer). Add to `~/Library/Application Support/Claude/claude_desktop_config.json` (macOS), `%APPDATA%\Claude\claude_desktop_config.json` (Windows) or `~/.config/Claude/claude_desktop_config.json` (Linux), then restart Claude Desktop. On Windows, `command` ends in `arc-mcp.exe`, and each backslash in a path is written `\\` in JSON:
 
 ```json
 {
   "mcpServers": {
     "arc": {
-      "command": "/Users/you/go/bin/arc-mcp",
+      "command": "/absolute/path/to/arc-mcp",
       "env": {
         "ARC_URL": "http://localhost:8000",
         "ARC_TOKEN_FILE": "/Users/you/.config/arc-mcp/token"
@@ -252,7 +285,7 @@ Add to `.cursor/mcp.json` in your project root (or `~/.cursor/mcp.json` for ever
   "mcpServers": {
     "arc": {
       "type": "stdio",
-      "command": "${userHome}/go/bin/arc-mcp",
+      "command": "/absolute/path/to/arc-mcp",
       "env": {
         "ARC_URL": "http://localhost:8000",
         "ARC_TOKEN_FILE": "${userHome}/.config/arc-mcp/token"
@@ -270,7 +303,7 @@ Open the MCP config file from Cascade's MCP settings ("Open MCP config file"; `~
 {
   "mcpServers": {
     "arc": {
-      "command": "/Users/you/go/bin/arc-mcp",
+      "command": "/absolute/path/to/arc-mcp",
       "env": {
         "ARC_URL": "http://localhost:8000",
         "ARC_TOKEN_FILE": "/Users/you/.config/arc-mcp/token"
