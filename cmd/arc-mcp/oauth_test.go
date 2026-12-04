@@ -47,31 +47,29 @@ func unsetEnv(t *testing.T, keys ...string) {
 
 func TestCheckOAuthMode(t *testing.T) {
 	unsetEnv(t, "ARC_TOKEN", "ARC_TOKEN_FILE", "ARC_MCP_HTTP_TOKEN", "ARC_MCP_HTTP_TOKEN_FILE")
-	if err := checkOAuthMode("http", "", "https://arc.example.com", false, nil); err != nil {
+	if err := checkOAuthMode("http", "", "https://arc.example.com", false); err != nil {
 		t.Fatal(err)
 	}
 	cases := []struct {
 		env, transport, flagTok, url string
 		insecureListen               bool
-		args                         []string
 	}{
-		{"", "http", "", "https://arc.example.com", false, []string{"false", "--oauth-scopes", "x"}},
-		{"", "stdio", "", "https://arc.example.com", false, nil},
-		{"ARC_TOKEN", "http", "", "https://arc.example.com", false, nil},
-		{"ARC_TOKEN_FILE", "http", "", "https://arc.example.com", false, nil},
-		{"", "http", "x", "https://arc.example.com", false, nil},
-		{"ARC_MCP_HTTP_TOKEN", "http", "", "https://arc.example.com", false, nil},
-		{"ARC_MCP_HTTP_TOKEN_FILE", "http", "", "https://arc.example.com", false, nil},
-		{"", "http", "", "https://arc.example.com", true, nil},
-		{"", "http", "", "https://arc.example.com/?token=x", false, nil},
-		{"", "http", "", "https://u:p@arc.example.com", false, nil},
+		{"", "stdio", "", "https://arc.example.com", false},
+		{"ARC_TOKEN", "http", "", "https://arc.example.com", false},
+		{"ARC_TOKEN_FILE", "http", "", "https://arc.example.com", false},
+		{"", "http", "x", "https://arc.example.com", false},
+		{"ARC_MCP_HTTP_TOKEN", "http", "", "https://arc.example.com", false},
+		{"ARC_MCP_HTTP_TOKEN_FILE", "http", "", "https://arc.example.com", false},
+		{"", "http", "", "https://arc.example.com", true},
+		{"", "http", "", "https://arc.example.com/?token=x", false},
+		{"", "http", "", "https://u:p@arc.example.com", false},
 	}
 	for _, c := range cases {
 		unsetEnv(t, "ARC_TOKEN", "ARC_TOKEN_FILE", "ARC_MCP_HTTP_TOKEN", "ARC_MCP_HTTP_TOKEN_FILE")
 		if c.env != "" {
 			t.Setenv(c.env, "/x")
 		}
-		if checkOAuthMode(c.transport, c.flagTok, c.url, c.insecureListen, c.args) == nil {
+		if checkOAuthMode(c.transport, c.flagTok, c.url, c.insecureListen) == nil {
 			t.Errorf("%+v accepted", c)
 		}
 	}

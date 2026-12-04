@@ -103,6 +103,8 @@ Boolean variables take `true`/`false` (or `1`/`0`); any other value is refused a
 
 Every flag except `--extension` and `--version` also has the environment variable in the table above. The inbound HTTP token has no flag, so it never shows in the process list.
 
+arc-mcp takes flags only, and refuses to start with a leftover argument: Go stops reading flags at the first word that is not one, so `--insecure false --tls-cert c` would set `--insecure` and ignore every flag after `false`. Give a boolean flag its value with `=` (`--insecure=false`), or leave the value out for `true`.
+
 ### Token hygiene
 
 Use a dedicated, short-lived Arc token with only the `read` permission for
