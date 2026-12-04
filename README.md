@@ -454,11 +454,11 @@ clustering and the two schedulers. It is off by default: turn it on with
 `--tools=data,enterprise` (or add `enterprise` to any other list). The list
 takes commas, not spaces: in `--tools data enterprise`, `enterprise` is a
 separate argument, ignored with a startup warning, and only `data` is served
-(in oauth mode it refuses the start). Every route
-it reads accepts any valid Arc token, so a read-only token is enough: arc-mcp's
-own in static mode, each caller's in passthrough, and the token each identity
-maps to in oauth. Enterprise areas Arc serves only to an admin token (tiered
-storage, the cluster's file manifest) are in the `admin` group, not here.
+(in oauth mode it refuses the start). Every route it reads accepts any valid
+Arc token, so a read-only token is enough: arc-mcp's own in static mode, each
+caller's in passthrough, and the token each identity maps to in oauth.
+Enterprise areas Arc serves only to an admin token (tiered storage, the
+cluster's file manifest) are in the `admin` group, not here.
 
 | `view` | Arc route | What it holds |
 |---|---|---|

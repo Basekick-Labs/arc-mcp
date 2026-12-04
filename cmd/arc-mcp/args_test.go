@@ -584,27 +584,32 @@ func TestBadFlagError(t *testing.T) {
 }
 
 // A tool-group list split by a space is a stray: the groups are what
-// --tools names up to the space, never more, and the flags after the
-// stray still apply. The groups line is compared whole, so a stray that
-// was folded into the list would fail. In oauth any stray is refused.
+// --tools names up to the space, and the flags after the stray still
+// apply. When nothing before the space names a group (--tools= x), the
+// list is blank and falls back to the default, data, as --tools= alone
+// does. The groups line is compared whole, so a stray that was folded
+// into the list would fail. In oauth any stray is refused.
 func TestToolGroupsWithAStray(t *testing.T) {
 	const started = "arc-mcp server starting (max-rows=7, timeout=9s)"
 	rest := []string{"--max-rows", "7", "--timeout", "9s"}
 	cases := []struct {
 		name    string
 		args    []string
-		warning string // "" for none
+		warning string // "" for none; otherwise exactly one such warning
 		groups  string
+		blank   bool // the "names no tool group" line
 	}{
 		{"split list", append([]string{"--tools", "data", "enterprise"}, rest...),
 			"WARNING: ignoring argument 3 (not shown; after --tools and its value): arc-mcp takes flags only; the other flags apply",
-			"Tool groups: data"},
+			"Tool groups: data", false},
 		{"comma list", append([]string{"--tools", "data,enterprise"}, rest...),
-			"", "Tool groups: data,enterprise"},
+			"", "Tool groups: data,enterprise", false},
 		{"stray before --tools", append([]string{"x", "--tools", "enterprise"}, rest...),
-			"WARNING: ignoring argument 1 (not shown): ", "Tool groups: enterprise"},
+			"WARNING: ignoring argument 1 (not shown): ", "Tool groups: enterprise", false},
 		{"last --tools wins past a stray", append([]string{"--tools", "data,enterprise", "x", "--tools", "data"}, rest...),
-			"WARNING: ignoring argument 3 (not shown; after --tools and its value): ", "Tool groups: data"},
+			"WARNING: ignoring argument 3 (not shown; after --tools and its value): ", "Tool groups: data", false},
+		{"empty --tools, then a group", append([]string{"--tools=", "enterprise"}, rest...),
+			"WARNING: ignoring argument 2 (not shown; after --tools and its value): ", "Tool groups: data", true},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -623,10 +628,15 @@ func TestToolGroupsWithAStray(t *testing.T) {
 			if code != 0 || groups < 0 || applied < 0 {
 				t.Fatalf("exit %d, want 0, %q and a line starting %q\nstderr:\n%s", code, c.groups, started, stderr)
 			}
-			warned := indexOf(lines, "WARNING: ignoring")
+			if b := indexOf(lines, "--tools/ARC_MCP_TOOLS names no tool group; using the default, data") >= 0; b != c.blank {
+				t.Fatalf("blank-list line %v, want %v\nstderr:\n%s", b, c.blank, stderr)
+			}
+			warned, n := indexOf(lines, "WARNING: ignoring"), strings.Count(stderr, "WARNING: ignoring")
 			switch {
 			case c.warning == "" && warned >= 0:
 				t.Fatalf("unexpected warning %q\nstderr:\n%s", lines[warned], stderr)
+			case c.warning != "" && n != 1:
+				t.Fatalf("%d stray warnings, want 1\nstderr:\n%s", n, stderr)
 			case c.warning != "" && (warned < 0 || !strings.HasPrefix(lines[warned], c.warning) || warned > groups):
 				t.Fatalf("want a line starting %q before %q\nstderr:\n%s", c.warning, c.groups, stderr)
 			}
