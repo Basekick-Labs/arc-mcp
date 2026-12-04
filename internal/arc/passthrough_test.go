@@ -187,3 +187,20 @@ func TestProbeAuthEnforced(t *testing.T) {
 		t.Errorf("unreachable: %v", err)
 	}
 }
+
+// In the oauth mode the token Arc rejected is the one arc-mcp maps the
+// user to: the message sends the user to the operator, not to their
+// client's configuration.
+func TestMappedTokensMessage(t *testing.T) {
+	c := NewClient("http://127.0.0.1:1", "", time.Second)
+	c.EnableMappedTokens(nil)
+	msg := c.UserMessage(&Error{Kind: KindAuth, Detail: "x"})
+	if !strings.Contains(msg, "operator") || strings.Contains(msg, "MCP client") || !c.Passthrough() {
+		t.Errorf("mapped: %q", msg)
+	}
+	p := NewClient("http://127.0.0.1:1", "", time.Second)
+	p.EnablePassthrough(nil)
+	if msg := p.UserMessage(&Error{Kind: KindAuth, Detail: "x"}); !strings.Contains(msg, "MCP client") {
+		t.Errorf("passthrough: %q", msg)
+	}
+}

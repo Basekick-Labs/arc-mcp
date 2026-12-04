@@ -1,0 +1,219 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"log"
+	"net"
+	"os"
+	"os/signal"
+	"slices"
+	"sort"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/basekick-labs/arc-mcp/internal/httpserve"
+	"github.com/basekick-labs/arc-mcp/internal/loopback"
+	"github.com/basekick-labs/arc-mcp/internal/oauth"
+	"github.com/basekick-labs/arc-mcp/internal/oauthgate"
+)
+
+// The oauth mode's settings (#2): each flag has an ARC_MCP_OAUTH_* variable.
+const (
+	envOAuthIssuer   = "ARC_MCP_OAUTH_ISSUER"
+	envOAuthResource = "ARC_MCP_OAUTH_RESOURCE"
+	envOAuthAudience = "ARC_MCP_OAUTH_AUDIENCE"
+	envOAuthJWKSURL  = "ARC_MCP_OAUTH_JWKS_URL"
+	envOAuthScopes   = "ARC_MCP_OAUTH_SCOPES"
+	envOAuthMapping  = "ARC_MCP_OAUTH_MAPPING_FILE"
+	envOAuthUntyped  = "ARC_MCP_OAUTH_UNTYPED_TOKENS"
+	envOAuthProxy    = "ARC_MCP_OAUTH_PROXY_FROM_ENV"
+)
+
+var oauthEnvs = []string{envOAuthIssuer, envOAuthResource, envOAuthAudience, envOAuthJWKSURL, envOAuthScopes, envOAuthMapping, envOAuthUntyped, envOAuthProxy}
+
+type oauthSettings struct {
+	issuer, resource, audience, jwksURL, scopes, mappingFile *string
+	untyped, proxyFromEnv                                    *bool
+}
+
+func registerOAuthFlags(fs *flag.FlagSet) oauthSettings {
+	return oauthSettings{
+		issuer:       fs.String("oauth-issuer", os.Getenv(envOAuthIssuer), "oauth mode: the authorization server's issuer, exactly as its tokens' iss (a trailing slash counts)"),
+		resource:     fs.String("oauth-resource", os.Getenv(envOAuthResource), "oauth mode: this server's public MCP URL, as clients are configured with it (for example https://mcp.example.com/mcp)"),
+		audience:     fs.String("oauth-audience", os.Getenv(envOAuthAudience), "oauth mode: the aud value tokens must carry (default: --oauth-resource)"),
+		jwksURL:      fs.String("oauth-jwks-url", os.Getenv(envOAuthJWKSURL), "oauth mode: the authorization server's JWKS URL (default: discovered from the issuer's metadata)"),
+		scopes:       fs.String("oauth-scopes", os.Getenv(envOAuthScopes), "oauth mode: scopes every token must carry, space- or comma-separated (default: none)"),
+		mappingFile:  fs.String("oauth-mapping-file", os.Getenv(envOAuthMapping), "oauth mode: JSON file mapping each identity (token subject) to its Arc token"),
+		untyped:      fs.Bool("oauth-untyped-tokens", envBool(envOAuthUntyped), "oauth mode: accept access tokens typed JWT or untyped (Keycloak's default) when nothing in them marks an ID token"),
+		proxyFromEnv: fs.Bool("oauth-proxy-from-env", envBool(envOAuthProxy), "oauth mode: fetch the authorization server's metadata and keys through HTTPS_PROXY (https only)"),
+	}
+}
+
+// checkOAuthUnset refuses oauth settings outside the oauth mode, from a
+// flag or the environment, so OAuth is never silently off. A boolean
+// variable set to false sets nothing (a chart may always render it).
+func checkOAuthUnset(fs *flag.FlagSet, mode string) error {
+	var set []string
+	fs.Visit(func(f *flag.Flag) {
+		if strings.HasPrefix(f.Name, "oauth-") {
+			set = append(set, "--"+f.Name)
+		}
+	})
+	for _, kv := range os.Environ() {
+		k, v, _ := strings.Cut(kv, "=")
+		if !strings.HasPrefix(k, "ARC_MCP_OAUTH_") || v == "" {
+			continue
+		}
+		if b, err := strconv.ParseBool(v); err == nil && !b && (k == envOAuthUntyped || k == envOAuthProxy) {
+			continue
+		}
+		set = append(set, k)
+	}
+	if len(set) == 0 {
+		return nil
+	}
+	sort.Strings(set)
+	return fmt.Errorf("%s is set but --auth-mode is %s: the oauth settings apply only to --auth-mode oauth (set ARC_MCP_AUTH_MODE=oauth, or unset them)", strings.Join(set, ", "), mode)
+}
+
+// checkOAuthEnv refuses an ARC_MCP_OAUTH_* variable arc-mcp does not know,
+// a misspelling that would otherwise leave a setting at its default.
+func checkOAuthEnv() error {
+	for _, kv := range os.Environ() {
+		if k, _, _ := strings.Cut(kv, "="); strings.HasPrefix(k, "ARC_MCP_OAUTH_") && !slices.Contains(oauthEnvs, k) {
+			return fmt.Errorf("unknown setting %s; the oauth settings are %s", k, strings.Join(oauthEnvs, ", "))
+		}
+	}
+	return nil
+}
+
+// oauthMode is the oauth mode set up: the gate in front of /mcp, and what
+// main still has to start.
+type oauthMode struct {
+	gate                   *oauthgate.Gate
+	store                  *oauthgate.Store
+	verifier               *oauth.Verifier
+	issuer, resource       string
+	audience, jwks, scopes string
+	untyped, proxyFromEnv  bool
+}
+
+// setupOAuth checks the settings, loads the mapping file and builds the
+// gate. Nothing reaches the network.
+func setupOAuth(s oauthSettings, arcVerify httpserve.Verifier) (*oauthMode, error) {
+	if err := checkOAuthEnv(); err != nil {
+		return nil, err
+	}
+	switch {
+	case *s.issuer == "":
+		return nil, errors.New("--auth-mode oauth needs --oauth-issuer (ARC_MCP_OAUTH_ISSUER)")
+	case *s.resource == "":
+		return nil, errors.New("--auth-mode oauth needs --oauth-resource (ARC_MCP_OAUTH_RESOURCE): this server's public MCP URL")
+	case *s.mappingFile == "":
+		return nil, errors.New("--auth-mode oauth needs --oauth-mapping-file (ARC_MCP_OAUTH_MAPPING_FILE)")
+	}
+	if _, err := oauthgate.ParseResource(*s.resource); err != nil {
+		return nil, err
+	}
+	scopes, err := oauthgate.ParseScopes(*s.scopes)
+	if err != nil {
+		return nil, err
+	}
+	audience := *s.audience
+	if audience == "" {
+		audience = *s.resource
+	}
+	cfg := oauth.Config{
+		Issuer:               *s.issuer,
+		Audience:             audience,
+		JWKSURL:              *s.jwksURL,
+		ProxyFromEnvironment: *s.proxyFromEnv,
+	}
+	if *s.untyped {
+		cfg.UntypedAccessToken = oauth.AccessTokenEvidence
+	}
+	verifier, err := oauth.New(cfg)
+	if err != nil {
+		return nil, fmt.Errorf("--auth-mode oauth: %w", err)
+	}
+	store, err := oauthgate.LoadStore(*s.mappingFile, *s.issuer)
+	if err != nil {
+		return nil, fmt.Errorf("--auth-mode oauth: %w", err)
+	}
+	gate, err := oauthgate.New(oauthgate.Config{
+		Issuer: *s.issuer, Resource: *s.resource, Scopes: scopes,
+		Verifier: verifier, Mapping: store, ArcVerify: arcVerify,
+	})
+	if err != nil {
+		return nil, err
+	}
+	jwks := *s.jwksURL
+	if jwks == "" {
+		jwks = "discovered from the issuer"
+	}
+	scopeText := strings.Join(scopes, " ")
+	if scopeText == "" {
+		scopeText = "none"
+	}
+	return &oauthMode{gate: gate, store: store, verifier: verifier, issuer: *s.issuer, resource: *s.resource,
+		audience: audience, jwks: jwks, scopes: scopeText, untyped: *s.untyped, proxyFromEnv: *s.proxyFromEnv}, nil
+}
+
+// configLog is the effective oauth configuration, logged at startup.
+func (o *oauthMode) configLog() []string {
+	lines := []string{
+		fmt.Sprintf("oauth: issuer %s, audience %s, resource %s, keys %s, required scopes %s, untyped tokens %t, proxy from environment %t, %d identities mapped",
+			o.issuer, o.audience, o.resource, o.jwks, o.scopes, o.untyped, o.proxyFromEnv, o.store.Len()),
+		"oauth: protected-resource metadata at " + o.gate.MetadataURL(),
+	}
+	if o.untyped {
+		lines = append(lines, "WARNING: --oauth-untyped-tokens: access tokens without typ at+jwt are accepted when they carry a scope and nothing marks them as ID tokens; prefer an authorization server that types its access tokens")
+	}
+	if o.store.Len() == 0 {
+		lines = append(lines, "WARNING: oauth: the mapping file maps nobody; every signed-in caller gets 403")
+	}
+	return lines
+}
+
+// watchMapping reloads the mapping on SIGHUP and polls the file. The
+// SIGHUP handler is installed here, before arc-mcp contacts Arc, so a
+// SIGHUP from then on never kills the process (its default action).
+// Windows has no SIGHUP: the poll alone applies there.
+func (o *oauthMode) watchMapping() {
+	hup := make(chan os.Signal, 1)
+	signal.Notify(hup, syscall.SIGHUP)
+	go o.store.Run(context.Background(), hup)
+}
+
+// loadKeys fetches the authorization server's keys before serving, so the
+// first callers do not wait on it. A failure is logged and does not stop
+// the start: requests with a token get 503 until the keys load.
+func (o *oauthMode) loadKeys() {
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	defer cancel()
+	if err := o.verifier.Refresh(ctx); err != nil {
+		log.Printf("WARNING: oauth: the authorization server's keys are not loaded (%v); requests with a token get 503 until they are", err)
+		return
+	}
+	log.Printf("oauth: the authorization server's signing keys are loaded")
+}
+
+// warnings are the startup warnings for settings that work only with the
+// deployment set up to match them.
+func (o *oauthMode) warnings(ln net.Addr, allowAnyHost bool) []string {
+	var w []string
+	u, _ := oauthgate.ParseResource(o.resource)
+	if p := u.EscapedPath(); p != httpserve.Path {
+		w = append(w, fmt.Sprintf("WARNING: --oauth-resource has the path %q but arc-mcp serves %s: the proxy in front must route %s to %s, and %s to arc-mcp unchanged",
+			p, httpserve.Path, p, httpserve.Path, o.gate.MetadataURL()))
+	}
+	if tcp, ok := ln.(*net.TCPAddr); ok && tcp.IP.IsLoopback() && !allowAnyHost && !loopback.Host(u.Hostname()) {
+		w = append(w, fmt.Sprintf("WARNING: the listener is loopback and --oauth-resource names %s: requests forwarded with that Host header are refused (DNS-rebinding protection) unless --allow-any-host is set", u.Host))
+	}
+	return w
+}

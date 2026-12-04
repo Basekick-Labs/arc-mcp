@@ -56,7 +56,18 @@ type Options struct {
 	// QueryTimeout is arc-mcp's --timeout, which sizes the write timeout and
 	// the shutdown grace period; 0 means queries have no deadline.
 	QueryTimeout time.Duration
+	// Gate, when set, authenticates every /mcp request in place of Verify
+	// (the oauth mode): it answers refusals itself and annotates the access
+	// log with NoteAuth and NoteCaller.
+	Gate func(http.Handler) http.Handler
+	// WellKnown, when set, serves /.well-known/ without authentication (the
+	// oauth mode's protected-resource metadata); it answers 404 for any
+	// path it does not serve.
+	WellKnown http.Handler
 }
+
+// authenticated reports whether /mcp requires a credential.
+func (o Options) authenticated() bool { return o.Verify != nil || o.Gate != nil }
 
 // Verifier authenticates a bearer token. It returns nil when the token is
 // accepted, with an identity for the access log ("" when there is none);
@@ -139,7 +150,7 @@ func checkListener(addr net.Addr, opts Options) error {
 	tcp, ok := addr.(*net.TCPAddr)
 	loopback := ok && tcp.IP.IsLoopback()
 	switch {
-	case loopback && opts.AllowAnyHost && opts.Verify == nil && !opts.InsecureListen:
+	case loopback && opts.AllowAnyHost && !opts.authenticated() && !opts.InsecureListen:
 		// Without the Host check and without a token, a web page that
 		// rebinds its name to 127.0.0.1 is same-origin and gets through.
 		return errors.New("refusing --allow-any-host without an inbound token: any web page open on this machine could reach the endpoint through DNS rebinding. " +
@@ -147,12 +158,16 @@ func checkListener(addr net.Addr, opts Options) error {
 	case loopback:
 		return nil
 	case opts.RequireTLS && opts.TLSCertFile == "":
-		return fmt.Errorf("refusing to listen on %s without TLS: every request carries a caller's Arc token. "+
-			"Set --tls-cert and --tls-key, or pass --tls-upstream when TLS terminates in front of arc-mcp", addr)
-	case opts.Verify == nil && !opts.InsecureListen:
+		carried := "a caller's Arc token"
+		if opts.Gate != nil {
+			carried = "a caller's access token"
+		}
+		return fmt.Errorf("refusing to listen on %s without TLS: every request carries %s. "+
+			"Set --tls-cert and --tls-key, or pass --tls-upstream when TLS terminates in front of arc-mcp", addr, carried)
+	case !opts.authenticated() && !opts.InsecureListen:
 		return fmt.Errorf("refusing to listen on %s without an inbound token: anyone who can reach it could query Arc with arc-mcp's token. "+
 			"Set ARC_MCP_HTTP_TOKEN_FILE (or ARC_MCP_HTTP_TOKEN), listen on 127.0.0.1, or pass --insecure-listen", addr)
-	case opts.Verify == nil:
+	case !opts.authenticated():
 		log.Printf("WARNING: --insecure-listen: %s accepts requests from anyone who can reach it, with no token", addr)
 	case opts.TLSCertFile == "":
 		log.Printf("WARNING: %s is not loopback and serves plain HTTP: the inbound token travels in cleartext unless TLS terminates in front of arc-mcp", addr)
@@ -183,12 +198,18 @@ func Handler(server *mcp.Server, opts Options) http.Handler {
 		h = limitConcurrency(h, opts.MaxConcurrent)
 	}
 	h = rpcInfo(h)
-	if opts.Verify != nil {
+	switch {
+	case opts.Gate != nil:
+		h = opts.Gate(h)
+	case opts.Verify != nil:
 		h = requireBearer(h, opts.Verify)
 	}
 
 	mux := http.NewServeMux()
 	mux.Handle(Path, h)
+	if opts.WellKnown != nil {
+		mux.Handle("/.well-known/", opts.WellKnown)
+	}
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		// Liveness only: it does not call Arc (arc_health does, in the ops
 		// group), so a slow Arc does not get arc-mcp restarted.
@@ -291,7 +312,22 @@ func limitConcurrency(next http.Handler, n int) http.Handler {
 type reqInfoKey struct{}
 
 type reqInfo struct {
-	method, tool, caller string
+	method, tool, caller, auth string
+}
+
+// NoteCaller names the caller of r in its access log line (a Gate's
+// success, or a verified identity it refused).
+func NoteCaller(r *http.Request, caller string) {
+	if info, ok := r.Context().Value(reqInfoKey{}).(*reqInfo); ok {
+		info.caller = caller
+	}
+}
+
+// NoteAuth records in r's access log line why a Gate refused it.
+func NoteAuth(r *http.Request, reason string) {
+	if info, ok := r.Context().Value(reqInfoKey{}).(*reqInfo); ok {
+		info.auth = reason
+	}
 }
 
 // rpcInfo caps the body, refuses JSON-RPC batches, and notes the JSON-RPC
@@ -397,6 +433,9 @@ func accessLog(next http.Handler) http.Handler {
 		}
 		if info.caller != "" {
 			line += " caller=" + logField(info.caller)
+		}
+		if info.auth != "" {
+			line += " auth=" + logField(info.auth)
 		}
 		log.Print(line) //nolint:gosec // #nosec G706 -- client values pass through logField
 	})

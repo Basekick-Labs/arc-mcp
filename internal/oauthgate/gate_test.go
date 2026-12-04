@@ -1,0 +1,490 @@
+package oauthgate
+
+import (
+	"crypto/rand"
+	"crypto/rsa"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	jose "github.com/go-jose/go-jose/v4"
+
+	"github.com/basekick-labs/arc-mcp/internal/arc"
+	"github.com/basekick-labs/arc-mcp/internal/callerauth"
+	"github.com/basekick-labs/arc-mcp/internal/httpserve"
+	"github.com/basekick-labs/arc-mcp/internal/oauth"
+	"github.com/basekick-labs/arc-mcp/internal/tools"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+)
+
+var (
+	keyOnce sync.Once
+	sigKey  *rsa.PrivateKey
+)
+
+func signingKey(*testing.T) *rsa.PrivateKey {
+	keyOnce.Do(func() {
+		var err error
+		if sigKey, err = rsa.GenerateKey(rand.Reader, 2048); err != nil {
+			panic(err)
+		}
+	})
+	return sigKey
+}
+
+// arcFake is Arc for the gate tests: it knows tokens by value (token ->
+// id), answers verify as Arc does, answers a query with the token it was
+// sent, and records every Authorization header on every path.
+type arcFake struct {
+	mu      sync.Mutex
+	tokens  map[string]int64
+	seen    []string // "path token"
+	down    atomic.Bool
+	queries atomic.Int64
+}
+
+func (f *arcFake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	tok := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+	f.mu.Lock()
+	f.seen = append(f.seen, r.URL.Path+" "+tok)
+	id, ok := f.tokens[tok]
+	f.mu.Unlock()
+	if f.down.Load() {
+		w.WriteHeader(http.StatusBadGateway)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	if r.URL.Path == "/api/v1/auth/verify" {
+		if !ok {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = io.WriteString(w, `{"valid":false}`)
+			return
+		}
+		_, _ = fmt.Fprintf(w, `{"valid":true,"token_info":{"id":%d,"name":"t","permissions":["read"]},"permissions":["read"]}`, id)
+		return
+	}
+	if !ok {
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = io.WriteString(w, `{"success":false,"error":"Invalid or expired token"}`)
+		return
+	}
+	if r.URL.Path == "/health" || strings.HasPrefix(r.URL.Path, "/api/v1/metrics") {
+		_, _ = io.WriteString(w, `{"status":"ok"}`)
+		return
+	}
+	f.queries.Add(1)
+	b, _ := json.Marshal(map[string]any{"success": true, "columns": []string{"token"}, "data": [][]any{{"seen:" + tok}}, "row_count": 1})
+	_, _ = w.Write(b)
+}
+
+func (f *arcFake) headers() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.seen...)
+}
+
+type gateRig struct {
+	srv      *httptest.Server
+	jwks     *httptest.Server
+	jwksDown atomic.Bool
+	arc      *arcFake
+	store    *Store
+	path     string
+	gate     *Gate
+	resource string
+}
+
+const resourcePath = "/mcp"
+
+// newGateRig is the oauth mode end to end: a JWKS, the verifier, a
+// mapping (alice -> arc-alice, bob -> arc-bob), callerauth, the Arc client
+// with mapped tokens, the MCP server with the data and ops tools, and
+// httpserve with the gate, against arcFake.
+func newGateRig(t *testing.T, scopes ...string) *gateRig {
+	t.Helper()
+	r := &gateRig{arc: &arcFake{tokens: map[string]int64{"arc-alice": 2, "arc-bob": 3, "arc-carl": 4}}}
+	key := signingKey(t)
+	set, _ := json.Marshal(jose.JSONWebKeySet{Keys: []jose.JSONWebKey{{Key: &key.PublicKey, KeyID: "k1", Algorithm: "RS256", Use: "sig"}}})
+	r.jwks = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if r.jwksDown.Load() {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		_, _ = w.Write(set)
+	}))
+	t.Cleanup(r.jwks.Close)
+	arcSrv := httptest.NewServer(r.arc)
+	t.Cleanup(arcSrv.Close)
+
+	r.path = filepath.Join(t.TempDir(), "mapping.json")
+	writeMapping(t, r.path, "alice-sub", "arc-alice", "bob-sub", "arc-bob", "carl-sub", "arc-revoked")
+	var err error
+	if r.store, err = LoadStore(r.path, testIssuer); err != nil {
+		t.Fatal(err)
+	}
+	r.resource = "http://127.0.0.1:18122" + resourcePath
+	v, err := oauth.New(oauth.Config{Issuer: testIssuer, Audience: r.resource, JWKSURL: r.jwks.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := arc.NewClient(arcSrv.URL, "", 5*time.Second)
+	cv := callerauth.New(client)
+	client.EnableMappedTokens(cv.Forget)
+	r.gate, err = New(Config{Issuer: testIssuer, Resource: r.resource, Scopes: scopes, Verifier: v, Mapping: r.store, ArcVerify: cv.Verify})
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := mcp.NewServer(&mcp.Implementation{Name: "arc-mcp", Version: "test"}, nil)
+	tools.RegisterAll(server, client, tools.Groups{Data: true, Ops: true}, 500, 50_000)
+	r.srv = httptest.NewServer(httpserve.Handler(server, httpserve.Options{Gate: r.gate.Wrap, WellKnown: r.gate.Metadata(), MaxConcurrent: 16}))
+	t.Cleanup(r.srv.Close)
+	return r
+}
+
+// token signs an access token for sub; edit changes the claims.
+func token(t *testing.T, sub string, edit ...func(map[string]any)) string {
+	t.Helper()
+	now := time.Now()
+	c := map[string]any{"iss": testIssuer, "sub": sub, "aud": "http://127.0.0.1:18122/mcp", "azp": "mcp-test",
+		"exp": now.Add(5 * time.Minute).Unix(), "iat": now.Unix(), "scope": "openid arc-mcp"}
+	for _, e := range edit {
+		e(c)
+	}
+	s, err := jose.NewSigner(jose.SigningKey{Algorithm: jose.RS256, Key: signingKey(t)},
+		(&jose.SignerOptions{}).WithHeader("kid", "k1").WithType("at+jwt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := json.Marshal(c)
+	jws, err := s.Sign(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, _ := jws.CompactSerialize()
+	return out
+}
+
+func claim(k string, v any) func(map[string]any) { return func(c map[string]any) { c[k] = v } }
+
+const callBody = `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"query","arguments":{"database":"db","sql":"SELECT token FROM t"}}}`
+
+// do sends one request to /mcp with the Authorization header given ("" for none).
+// answer is what do returns of a response (its body already read and closed).
+type answer struct {
+	StatusCode int
+	Header     http.Header
+}
+
+func (r *gateRig) do(t *testing.T, method, auth string) (*answer, string) {
+	t.Helper()
+	var body io.Reader
+	if method == http.MethodPost {
+		body = strings.NewReader(callBody)
+	}
+	req, _ := http.NewRequestWithContext(t.Context(), method, r.srv.URL+httpserve.Path, body)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	if auth != "" {
+		req.Header.Set("Authorization", auth)
+	}
+	resp, err := r.srv.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	b, _ := io.ReadAll(resp.Body)
+	return &answer{resp.StatusCode, resp.Header}, string(b)
+}
+
+func TestGateRefusals(t *testing.T) {
+	logs := captureLog(t)
+	r := newGateRig(t)
+	meta := `resource_metadata="http://127.0.0.1:18122/.well-known/oauth-protected-resource/mcp"`
+	bad := base64.RawURLEncoding.EncodeToString
+	injected := bad([]byte(`{"alg":"RS256","kid":"k1","typ":"at+jwt","jwk":{"kty":"oct","k":"AA"}}`)) + "." + bad([]byte(`{"sub":"alice-sub"}`)) + ".c2ln"
+	jku := bad([]byte(`{"alg":"RS256","kid":"k9","jku":"`+r.jwks.URL+`/evil"}`)) + "." + bad([]byte(`{"iss":"`+testIssuer+`","sub":"alice-sub"}`)) + ".c2ln"
+	tests := []struct {
+		name, auth string
+		status     int
+		challenge  string
+		body       string
+	}{
+		{"no header", "", 401, "Bearer " + meta, bodyUnauthorized},
+		{"another scheme", "Basic YTpi", 401, "Bearer " + meta, bodyUnauthorized},
+		{"bearer, no value", "Bearer", 401, "Bearer " + meta + `, error="invalid_token"`, bodyUnauthorized},
+		{"bearer, unusable value", "Bearer a b", 401, "Bearer " + meta + `, error="invalid_token"`, bodyUnauthorized},
+		{"garbage", "Bearer not-a-jwt", 401, "Bearer " + meta + `, error="invalid_token"`, bodyUnauthorized},
+		{"expired", "Bearer " + token(t, "alice-sub", claim("exp", time.Now().Add(-2*time.Minute).Unix())), 401, "Bearer " + meta + `, error="invalid_token"`, bodyUnauthorized},
+		{"wrong audience", "Bearer " + token(t, "alice-sub", claim("aud", "http://127.0.0.1:18122/other")), 401, "Bearer " + meta + `, error="invalid_token"`, bodyUnauthorized},
+		{"wrong issuer", "Bearer " + token(t, "alice-sub", claim("iss", "http://127.0.0.1:18121/realms/other")), 401, "Bearer " + meta + `, error="invalid_token"`, bodyUnauthorized},
+		{"embedded jwk header", "Bearer " + injected, 401, "Bearer " + meta + `, error="invalid_token"`, bodyUnauthorized},
+		{"jku header", "Bearer " + jku, 401, "Bearer " + meta + `, error="invalid_token"`, bodyUnauthorized},
+		{"unmapped", "Bearer " + token(t, "carol-sub"), 403, "Bearer " + meta, bodyUnmapped},
+		{"mapped token Arc rejects", "Bearer " + token(t, "carl-sub"), 403, "Bearer " + meta, bodyArcRejected},
+	}
+	var tokens []string
+	for _, tt := range tests {
+		tokens = append(tokens, strings.TrimPrefix(tt.auth, "Bearer "))
+		for _, method := range []string{http.MethodPost, http.MethodGet, http.MethodDelete} {
+			resp, body := r.do(t, method, tt.auth)
+			if resp.StatusCode != tt.status || resp.Header.Get("WWW-Authenticate") != tt.challenge || body != tt.body {
+				t.Errorf("%s %s: %d %q %q\nwant %d %q %q", tt.name, method, resp.StatusCode, resp.Header.Get("WWW-Authenticate"), body, tt.status, tt.challenge, tt.body)
+			}
+		}
+	}
+	// The key set down: 503 with Retry-After, not a sign-in loop.
+	r.jwksDown.Store(true)
+	r2 := newGateRig(t)
+	r2.jwksDown.Store(true)
+	resp, body := r2.do(t, http.MethodPost, "Bearer "+token(t, "alice-sub"))
+	if resp.StatusCode != 503 || resp.Header.Get("Retry-After") == "" || resp.Header.Get("WWW-Authenticate") != "" || body != bodyUnavailable {
+		t.Errorf("keys down: %d %v %q", resp.StatusCode, resp.Header, body)
+	}
+	// Arc down: 503 Retry-After 5.
+	r3 := newGateRig(t)
+	r3.arc.down.Store(true)
+	resp, _ = r3.do(t, http.MethodPost, "Bearer "+token(t, "bob-sub"))
+	if resp.StatusCode != 503 || resp.Header.Get("Retry-After") != "5" {
+		t.Errorf("Arc down: %d %v", resp.StatusCode, resp.Header)
+	}
+	// Nothing reached a tool; only mapped tokens reached Arc; no access
+	// token and no mapped Arc token is in the log.
+	if n := r.arc.queries.Load(); n != 0 {
+		t.Errorf("%d queries reached Arc on refused requests", n)
+	}
+	for _, h := range append(r.arc.headers(), r3.arc.headers()...) {
+		if p, tok, _ := strings.Cut(h, " "); p != "/api/v1/auth/verify" || !strings.HasPrefix(tok, "arc-") {
+			t.Errorf("Arc saw %q", h)
+		}
+	}
+	out := logs.String()
+	for _, tok := range append(tokens, "arc-alice", "arc-bob", "arc-revoked") {
+		if len(tok) > 3 && strings.Contains(out, tok) {
+			t.Errorf("the log holds a token: %q", tok[:8])
+		}
+	}
+	for _, want := range []string{"auth=missing", "auth=invalid_token:expired", "auth=invalid_token:wrong_audience", "caller=oauth:sub=carol-sub auth=unmapped",
+		"caller=oauth:sub=carl-sub auth=arc_rejected", "auth=malformed", "auth=invalid_token:wrong_issuer", "auth=invalid_token:malformed"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("access log lacks %q:\n%s", want, out)
+		}
+	}
+}
+
+func TestGateScopes(t *testing.T) {
+	r := newGateRig(t, "arc-mcp", "arc:read")
+	resp, body := r.do(t, http.MethodPost, "Bearer "+token(t, "alice-sub"))
+	want := `Bearer resource_metadata="http://127.0.0.1:18122/.well-known/oauth-protected-resource/mcp", scope="arc-mcp arc:read", error="insufficient_scope"`
+	if resp.StatusCode != 403 || resp.Header.Get("WWW-Authenticate") != want || body != bodyScope {
+		t.Errorf("missing scope: %d %q %q", resp.StatusCode, resp.Header.Get("WWW-Authenticate"), body)
+	}
+	resp, _ = r.do(t, http.MethodPost, "")
+	if !strings.Contains(resp.Header.Get("WWW-Authenticate"), `scope="arc-mcp arc:read"`) {
+		t.Errorf("the 401 does not advertise the scopes: %q", resp.Header.Get("WWW-Authenticate"))
+	}
+	resp, _ = r.do(t, http.MethodPost, "Bearer "+token(t, "alice-sub", claim("scope", "openid arc:read arc-mcp")))
+	if resp.StatusCode != 200 {
+		t.Errorf("all scopes: %d", resp.StatusCode)
+	}
+}
+
+// Many identities at once, data and ops tools: each request reaches Arc
+// with exactly its own mapped token, and the access token never does.
+func TestEachIdentityReachesArcWithItsOwnToken(t *testing.T) {
+	logs := captureLog(t)
+	r := newGateRig(t)
+	users := map[string]string{"alice-sub": "arc-alice", "bob-sub": "arc-bob"}
+	jwts := map[string]string{}
+	for sub := range users {
+		jwts[sub] = token(t, sub)
+	}
+	var wg sync.WaitGroup
+	errs := make(chan string, 100)
+	for i := range 40 {
+		sub := "alice-sub"
+		if i%2 == 1 {
+			sub = "bob-sub"
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			hc := &http.Client{Transport: authHeader{"Bearer " + jwts[sub], r.srv.Client().Transport}}
+			cs, err := mcp.NewClient(&mcp.Implementation{Name: "t", Version: "t"}, nil).Connect(t.Context(),
+				&mcp.StreamableClientTransport{Endpoint: r.srv.URL + httpserve.Path, HTTPClient: hc, MaxRetries: -1}, nil)
+			if err != nil {
+				errs <- err.Error()
+				return
+			}
+			defer func() { _ = cs.Close() }()
+			res, err := cs.CallTool(t.Context(), &mcp.CallToolParams{Name: "query", Arguments: map[string]any{"database": "db", "sql": "SELECT token FROM t"}})
+			if err != nil {
+				errs <- err.Error()
+				return
+			}
+			text := ""
+			for _, c := range res.Content {
+				if tc, ok := c.(*mcp.TextContent); ok {
+					text += tc.Text
+				}
+			}
+			if !strings.Contains(text, "seen:"+users[sub]) {
+				errs <- sub + " got " + text
+			}
+			if _, err := cs.CallTool(t.Context(), &mcp.CallToolParams{Name: "arc_health"}); err != nil {
+				errs <- err.Error()
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for e := range errs {
+		t.Error(e)
+	}
+	for _, h := range r.arc.headers() {
+		_, tok, _ := strings.Cut(h, " ")
+		if tok != "" && tok != "arc-alice" && tok != "arc-bob" {
+			t.Errorf("Arc saw %q", h)
+		}
+		for _, j := range jwts {
+			if strings.Contains(h, j[:20]) {
+				t.Errorf("an access token reached Arc: %q", h[:40])
+			}
+		}
+	}
+	if !strings.Contains(logs.String(), "caller=oauth:sub=alice-sub,arc-token:2") {
+		t.Errorf("access log does not name the caller:\n%s", logs.String()[:min(2000, logs.Len())])
+	}
+}
+
+type authHeader struct {
+	v    string
+	next http.RoundTripper
+}
+
+func (a authHeader) RoundTrip(r *http.Request) (*http.Response, error) {
+	r = r.Clone(r.Context())
+	r.Header.Set("Authorization", a.v)
+	return a.next.RoundTrip(r)
+}
+
+// Removing an identity from the file refuses it from the next reload on,
+// mid-conversation.
+func TestRevocationByMapping(t *testing.T) {
+	_ = captureLog(t)
+	r := newGateRig(t)
+	bob := "Bearer " + token(t, "bob-sub")
+	if resp, _ := r.do(t, http.MethodPost, bob); resp.StatusCode != 200 {
+		t.Fatalf("bob before: %d", resp.StatusCode)
+	}
+	writeMapping(t, r.path, "alice-sub", "arc-alice")
+	r.store.Reload()
+	if resp, body := r.do(t, http.MethodPost, bob); resp.StatusCode != 403 || body != bodyUnmapped {
+		t.Fatalf("bob after removal: %d %q", resp.StatusCode, body)
+	}
+	if resp, _ := r.do(t, http.MethodPost, "Bearer "+token(t, "alice-sub")); resp.StatusCode != 200 {
+		t.Fatalf("alice after bob's removal: %d", resp.StatusCode)
+	}
+}
+
+func TestMetadata(t *testing.T) {
+	r := newGateRig(t, "arc-mcp")
+	for _, p := range []string{"/.well-known/oauth-protected-resource/mcp", "/.well-known/oauth-protected-resource"} {
+		resp, err := r.srv.Client().Do(getReq(t, r.srv.URL+p))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var md map[string]any
+		_ = json.NewDecoder(resp.Body).Decode(&md)
+		_ = resp.Body.Close()
+		want := `map[authorization_servers:[` + testIssuer + `] bearer_methods_supported:[header] resource:http://127.0.0.1:18122/mcp resource_name:arc-mcp scopes_supported:[arc-mcp]]`
+		if resp.StatusCode != 200 || fmt.Sprint(md) != want || resp.Header.Get("Content-Type") != "application/json" {
+			t.Errorf("%s: %d %v", p, resp.StatusCode, md)
+		}
+	}
+	for p, status := range map[string]int{
+		"/.well-known/oauth-protected-resource/mcp/x": 404,
+		"/.well-known/oauth-protected-resource/mc":    404,
+		"/.well-known/oauth-protected-resource/%6dcp": 404,
+		"/.well-known/oauth-authorization-server":     404,
+		"/.well-known/openid-configuration":           404,
+	} {
+		resp, err := r.srv.Client().Do(getReq(t, r.srv.URL+p))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != status {
+			t.Errorf("%s: %d, want %d", p, resp.StatusCode, status)
+		}
+	}
+	req, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, r.srv.URL+"/.well-known/oauth-protected-resource/mcp", nil)
+	resp, err := r.srv.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != 405 {
+		t.Errorf("POST: %d", resp.StatusCode)
+	}
+	// Liveness stays open; the old paths still answer 410.
+	for p, status := range map[string]int{"/healthz": 200, "/sse": 410, "/message": 410, "/": 404, "/mcp/x": 404} {
+		resp, err := r.srv.Client().Do(getReq(t, r.srv.URL+p))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != status {
+			t.Errorf("%s: %d, want %d", p, resp.StatusCode, status)
+		}
+	}
+}
+
+func TestParseResource(t *testing.T) {
+	for _, ok := range []string{"https://mcp.example.com/mcp", "https://mcp.example.com/arc/mcp", "http://127.0.0.1:18122/mcp", "http://[::1]:8080/mcp", "http://localhost/mcp", "https://10.0.0.5:8443/a-b_c~d.e/mcp"} {
+		if _, err := ParseResource(ok); err != nil {
+			t.Errorf("%s refused: %v", ok, err)
+		}
+	}
+	for _, bad := range []string{"", "mcp.example.com/mcp", "/mcp", "https://mcp.example.com", "https://mcp.example.com/", "https://mcp.example.com/mcp/",
+		"https://MCP.example.com/mcp", "HTTPS://mcp.example.com/mcp", "https://mcp.example.com:443/mcp", "http://localhost:80/mcp",
+		"http://mcp.example.com/mcp", "http://LOCALHOST/mcp", "http://foo.localhost/mcp", "https://u:p@mcp.example.com/mcp",
+		"https://mcp.example.com/mcp?x=1", "https://mcp.example.com/mcp?", "https://mcp.example.com/mcp#f", "https://mcp.example.com/a//mcp",
+		"https://mcp.example.com/a/../mcp", "https://mcp.example.com/./mcp", "https://mcp.example.com/a{b}/mcp", "https://mcp.example.com/a%20b/mcp",
+		`https://a"b/mcp`, "https://mcp_x.example.com/mcp"} {
+		if _, err := ParseResource(bad); err == nil {
+			t.Errorf("%q accepted", bad)
+		}
+	}
+}
+
+func TestParseScopes(t *testing.T) {
+	got, err := ParseScopes(" arc-mcp,arc:read  x ")
+	if err != nil || strings.Join(got, "|") != "arc-mcp|arc:read|x" {
+		t.Errorf("%v %v", got, err)
+	}
+	if got, err := ParseScopes(""); err != nil || got != nil {
+		t.Errorf("empty: %v %v", got, err)
+	}
+	for _, bad := range []string{`a"b`, `a\b`, "offline_access", "a a", "p\u00e4ss"} {
+		if _, err := ParseScopes(bad); err == nil {
+			t.Errorf("%q accepted", bad)
+		}
+	}
+}
+
+func getReq(t *testing.T, u string) *http.Request {
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, u, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return req
+}
