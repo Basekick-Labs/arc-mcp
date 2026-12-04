@@ -73,6 +73,7 @@ func TestLeftoverArgumentRefused(t *testing.T) {
 	}{
 		{"static stdio", []string{"--max-rows", "10", "stdio"}, "stdio"},
 		{"static stdio, boolean with a space", []string{"--insecure", "false", "--tools", "data,ops"}, "false"},
+		{"tool groups with a space", []string{"--tools", "data", "enterprise"}, "enterprise"},
 		{"static http", listen("extra"), "extra"},
 		{"passthrough http", listen("--auth-mode", "passthrough", "--allow-any-host", "true", "--tls-upstream"), "true"},
 		// No issuer, resource or mapping file: the refusal comes before the
