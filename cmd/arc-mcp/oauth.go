@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"net/url"
 	"os"
 	"os/signal"
 	"slices"
@@ -16,6 +17,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/basekick-labs/arc-mcp/internal/arc"
 	"github.com/basekick-labs/arc-mcp/internal/httpserve"
 	"github.com/basekick-labs/arc-mcp/internal/loopback"
 	"github.com/basekick-labs/arc-mcp/internal/oauth"
@@ -49,8 +51,8 @@ func registerOAuthFlags(fs *flag.FlagSet) oauthSettings {
 		jwksURL:      fs.String("oauth-jwks-url", os.Getenv(envOAuthJWKSURL), "oauth mode: the authorization server's JWKS URL (default: discovered from the issuer's metadata)"),
 		scopes:       fs.String("oauth-scopes", os.Getenv(envOAuthScopes), "oauth mode: scopes every token must carry, space- or comma-separated (default: none)"),
 		mappingFile:  fs.String("oauth-mapping-file", os.Getenv(envOAuthMapping), "oauth mode: JSON file mapping each identity (token subject) to its Arc token"),
-		untyped:      fs.Bool("oauth-untyped-tokens", envBool(envOAuthUntyped), "oauth mode: accept access tokens typed JWT or untyped (Keycloak's default) when nothing in them marks an ID token"),
-		proxyFromEnv: fs.Bool("oauth-proxy-from-env", envBool(envOAuthProxy), "oauth mode: fetch the authorization server's metadata and keys through HTTPS_PROXY (https only)"),
+		untyped:      fs.Bool("oauth-untyped-tokens", envBool(envOAuthUntyped), "oauth mode: also accept access tokens typed JWT or untyped (Keycloak's default) that carry a scope (scope or scp) and nothing that marks an ID token (nonce, at_hash, c_hash, typ other than Bearer, aud naming azp); it assumes the authorization server puts no scope in ID tokens"),
+		proxyFromEnv: fs.Bool("oauth-proxy-from-env", envBool(envOAuthProxy), "oauth mode: fetch the authorization server's metadata and keys through HTTPS_PROXY (https only; a proxy that intercepts TLS with a CA this system trusts could change the keys)"),
 	}
 }
 
@@ -60,6 +62,9 @@ func registerOAuthFlags(fs *flag.FlagSet) oauthSettings {
 func checkOAuthUnset(fs *flag.FlagSet, mode string) error {
 	var set []string
 	fs.Visit(func(f *flag.Flag) {
+		if b, ok := f.Value.(interface{ IsBoolFlag() bool }); ok && b.IsBoolFlag() && f.Value.String() == "false" {
+			return
+		}
 		if strings.HasPrefix(f.Name, "oauth-") {
 			set = append(set, "--"+f.Name)
 		}
@@ -95,12 +100,13 @@ func checkOAuthEnv() error {
 // oauthMode is the oauth mode set up: the gate in front of /mcp, and what
 // main still has to start.
 type oauthMode struct {
-	gate                   *oauthgate.Gate
-	store                  *oauthgate.Store
-	verifier               *oauth.Verifier
-	issuer, resource       string
-	audience, jwks, scopes string
-	untyped, proxyFromEnv  bool
+	gate             *oauthgate.Gate
+	store            *oauthgate.Store
+	verifier         *oauth.Verifier
+	cfg              oauth.Config // as the verifier got it
+	resourceURL      *url.URL
+	issuer, resource string
+	jwks, scopes     string
 }
 
 // setupOAuth checks the settings, loads the mapping file and builds the
@@ -117,7 +123,8 @@ func setupOAuth(s oauthSettings, arcVerify httpserve.Verifier) (*oauthMode, erro
 	case *s.mappingFile == "":
 		return nil, errors.New("--auth-mode oauth needs --oauth-mapping-file (ARC_MCP_OAUTH_MAPPING_FILE)")
 	}
-	if _, err := oauthgate.ParseResource(*s.resource); err != nil {
+	resourceURL, err := oauthgate.ParseResource(*s.resource)
+	if err != nil {
 		return nil, err
 	}
 	scopes, err := oauthgate.ParseScopes(*s.scopes)
@@ -152,26 +159,26 @@ func setupOAuth(s oauthSettings, arcVerify httpserve.Verifier) (*oauthMode, erro
 	if err != nil {
 		return nil, err
 	}
-	jwks := *s.jwksURL
-	if jwks == "" {
-		jwks = "discovered from the issuer"
+	jwks := "discovered from the issuer"
+	if *s.jwksURL != "" {
+		jwks = arc.RedactURL(*s.jwksURL)
 	}
 	scopeText := strings.Join(scopes, " ")
 	if scopeText == "" {
 		scopeText = "none"
 	}
-	return &oauthMode{gate: gate, store: store, verifier: verifier, issuer: *s.issuer, resource: *s.resource,
-		audience: audience, jwks: jwks, scopes: scopeText, untyped: *s.untyped, proxyFromEnv: *s.proxyFromEnv}, nil
+	return &oauthMode{gate: gate, store: store, verifier: verifier, cfg: cfg, resourceURL: resourceURL,
+		issuer: *s.issuer, resource: *s.resource, jwks: jwks, scopes: scopeText}, nil
 }
 
 // configLog is the effective oauth configuration, logged at startup.
 func (o *oauthMode) configLog() []string {
 	lines := []string{
 		fmt.Sprintf("oauth: issuer %s, audience %s, resource %s, keys %s, required scopes %s, untyped tokens %t, proxy from environment %t, %d identities mapped",
-			o.issuer, o.audience, o.resource, o.jwks, o.scopes, o.untyped, o.proxyFromEnv, o.store.Len()),
+			o.issuer, o.cfg.Audience, o.resource, o.jwks, o.scopes, o.cfg.UntypedAccessToken != nil, o.cfg.ProxyFromEnvironment, o.store.Len()),
 		"oauth: protected-resource metadata at " + o.gate.MetadataURL(),
 	}
-	if o.untyped {
+	if o.cfg.UntypedAccessToken != nil {
 		lines = append(lines, "WARNING: --oauth-untyped-tokens: access tokens without typ at+jwt are accepted when they carry a scope and nothing marks them as ID tokens; prefer an authorization server that types its access tokens")
 	}
 	if o.store.Len() == 0 {
@@ -211,7 +218,7 @@ func (o *oauthMode) loadKeys() {
 // deployment set up to match them.
 func (o *oauthMode) warnings(ln net.Addr, allowAnyHost bool) []string {
 	var w []string
-	u, _ := oauthgate.ParseResource(o.resource)
+	u := o.resourceURL
 	if p := u.EscapedPath(); p != httpserve.Path {
 		w = append(w, fmt.Sprintf("WARNING: --oauth-resource has the path %q but arc-mcp serves %s: the proxy in front must route %s to %s, and %s to arc-mcp unchanged",
 			p, httpserve.Path, p, httpserve.Path, o.gate.MetadataURL()))

@@ -162,7 +162,7 @@ func (g *Gate) Wrap(next http.Handler) http.Handler {
 			var oe *oauth.Error
 			switch {
 			case errors.As(err, &oe) && oe.Reason.Temporary():
-				g.refuse(w, r, http.StatusServiceUnavailable, "", reasonCode(oe.Reason), oe.RetryAfter)
+				g.refuse(w, r, http.StatusServiceUnavailable, "", "unavailable:"+reasonText(oe.Reason), oe.RetryAfter)
 			case errors.As(err, &oe):
 				g.refuse(w, r, http.StatusUnauthorized, "invalid_token", reasonCode(oe.Reason), 0)
 			default:
@@ -176,23 +176,25 @@ func (g *Gate) Wrap(next http.Handler) http.Handler {
 				return
 			}
 		}
-		// The verified subject always, the mapping's name in addition
-		// (names need not be unique).
-		caller := "oauth:sub=" + tok.Subject
+		// The caller field: the Arc token's id and the mapping's name
+		// first, the verified subject always and last (the access log
+		// cuts a long field from the end; names need not be unique).
+		sub := "sub=" + subjectField.Replace(tok.Subject)
 		id, ok := g.cfg.Mapping.Lookup(tok.Subject)
 		if !ok {
-			httpserve.NoteCaller(r, caller)
+			httpserve.NoteCaller(r, "oauth:"+sub)
 			g.refuse(w, r, http.StatusForbidden, "", "unmapped", 0)
 			return
 		}
-		if id.Name != "" {
-			caller += ",name=" + id.Name
-		}
 		arcID, err := g.cfg.ArcVerify(r.Context(), id.ArcToken)
+		caller := "oauth:"
 		if arcID != "" {
-			caller += "," + arcID
+			caller += arcID + ","
 		}
-		httpserve.NoteCaller(r, caller)
+		if id.Name != "" {
+			caller += "name=" + id.Name + ","
+		}
+		httpserve.NoteCaller(r, caller+sub)
 		switch {
 		case errors.Is(err, httpserve.ErrUnavailable):
 			g.refuse(w, r, http.StatusServiceUnavailable, "", "arc_unavailable", 5*time.Second)
@@ -242,9 +244,14 @@ func (g *Gate) refuse(w http.ResponseWriter, r *http.Request, status int, code, 
 }
 
 // reasonCode is a verifier refusal as the access log shows it.
-func reasonCode(r oauth.Reason) string {
-	return "invalid_token:" + strings.ReplaceAll(r.String(), " ", "_")
-}
+func reasonCode(r oauth.Reason) string { return "invalid_token:" + reasonText(r) }
+
+func reasonText(r oauth.Reason) string { return strings.ReplaceAll(r.String(), " ", "_") }
+
+// subjectField is a verified subject as it goes in the caller field: the
+// field's own separators (and %) are escaped, so a subject cannot pass for
+// another field of the line.
+var subjectField = strings.NewReplacer("%", "%25", ",", "%2C", "=", "%3D")
 
 // ParseResource checks --oauth-resource. Clients compare it with the URL
 // they were configured with, some exactly and some after WHATWG

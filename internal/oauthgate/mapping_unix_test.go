@@ -5,7 +5,9 @@ package oauthgate
 import (
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
+	"time"
 )
 
 func TestMappingFilePermissions(t *testing.T) {
@@ -58,4 +60,53 @@ func TestMappingFilePermissions(t *testing.T) {
 		t.Error("symlink in a world-writable directory accepted")
 	}
 	_ = os.Chmod(open, 0o700)
+}
+
+// The directory of the symlink's target is checked too.
+func TestMappingTargetDirectoryChecked(t *testing.T) {
+	open := filepath.Join(t.TempDir(), "open")
+	if err := os.Mkdir(open, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(open, "m.json")
+	writeMapping(t, target, "s", "t")
+	if err := os.Chmod(open, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(open, 0o700) })
+	link := filepath.Join(t.TempDir(), "m.json")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadStore(link, testIssuer); err == nil {
+		t.Error("a target in a world-writable directory accepted through a symlink")
+	}
+}
+
+// A FIFO in place of the file fails the reload at once (it is not a
+// regular file) instead of blocking it.
+func TestMappingFIFODoesNotBlock(t *testing.T) {
+	_ = captureLog(t)
+	path := filepath.Join(t.TempDir(), "m.json")
+	writeMapping(t, path, "s", "t")
+	s, err := LoadStore(path, testIssuer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mkfifo(path, 0o600); err != nil {
+		t.Skip("mkfifo:", err)
+	}
+	done := make(chan struct{})
+	go func() { s.Reload(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("a FIFO blocked the reload")
+	}
+	if _, ok := s.Lookup("s"); !ok {
+		t.Error("a FIFO unmapped everyone at once (it is a broken file, not a missing one)")
+	}
 }

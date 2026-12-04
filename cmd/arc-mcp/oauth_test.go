@@ -2,11 +2,16 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/basekick-labs/arc-mcp/internal/oauth"
+	"github.com/basekick-labs/arc-mcp/internal/oauthgate"
 )
 
 // The one table of what each mode decides. static and passthrough are
@@ -40,29 +45,31 @@ func unsetEnv(t *testing.T, keys ...string) {
 
 func TestCheckOAuthMode(t *testing.T) {
 	unsetEnv(t, "ARC_TOKEN", "ARC_TOKEN_FILE", "ARC_MCP_HTTP_TOKEN", "ARC_MCP_HTTP_TOKEN_FILE")
-	if err := checkOAuthMode("http", "", "https://arc.example.com", false); err != nil {
+	if err := checkOAuthMode("http", "", "https://arc.example.com", false, nil); err != nil {
 		t.Fatal(err)
 	}
 	cases := []struct {
 		env, transport, flagTok, url string
 		insecureListen               bool
+		args                         []string
 	}{
-		{"", "stdio", "", "https://arc.example.com", false},
-		{"ARC_TOKEN", "http", "", "https://arc.example.com", false},
-		{"ARC_TOKEN_FILE", "http", "", "https://arc.example.com", false},
-		{"", "http", "x", "https://arc.example.com", false},
-		{"ARC_MCP_HTTP_TOKEN", "http", "", "https://arc.example.com", false},
-		{"ARC_MCP_HTTP_TOKEN_FILE", "http", "", "https://arc.example.com", false},
-		{"", "http", "", "https://arc.example.com", true},
-		{"", "http", "", "https://arc.example.com/?token=x", false},
-		{"", "http", "", "https://u:p@arc.example.com", false},
+		{"", "http", "", "https://arc.example.com", false, []string{"false", "--oauth-scopes", "x"}},
+		{"", "stdio", "", "https://arc.example.com", false, nil},
+		{"ARC_TOKEN", "http", "", "https://arc.example.com", false, nil},
+		{"ARC_TOKEN_FILE", "http", "", "https://arc.example.com", false, nil},
+		{"", "http", "x", "https://arc.example.com", false, nil},
+		{"ARC_MCP_HTTP_TOKEN", "http", "", "https://arc.example.com", false, nil},
+		{"ARC_MCP_HTTP_TOKEN_FILE", "http", "", "https://arc.example.com", false, nil},
+		{"", "http", "", "https://arc.example.com", true, nil},
+		{"", "http", "", "https://arc.example.com/?token=x", false, nil},
+		{"", "http", "", "https://u:p@arc.example.com", false, nil},
 	}
 	for _, c := range cases {
 		unsetEnv(t, "ARC_TOKEN", "ARC_TOKEN_FILE", "ARC_MCP_HTTP_TOKEN", "ARC_MCP_HTTP_TOKEN_FILE")
 		if c.env != "" {
 			t.Setenv(c.env, "/x")
 		}
-		if checkOAuthMode(c.transport, c.flagTok, c.url, c.insecureListen) == nil {
+		if checkOAuthMode(c.transport, c.flagTok, c.url, c.insecureListen, c.args) == nil {
 			t.Errorf("%+v accepted", c)
 		}
 	}
@@ -94,6 +101,9 @@ func TestOAuthSettingsRefusedInOtherModes(t *testing.T) {
 	}
 	t.Setenv(envOAuthUntyped, "false")
 	t.Setenv(envOAuthProxy, "0")
+	if err := fs.Parse([]string{"--oauth-untyped-tokens=false"}); err != nil {
+		t.Fatal(err)
+	}
 	if err := checkOAuthUnset(fs, "static"); err != nil {
 		t.Fatalf("booleans set to false: %v", err)
 	}
@@ -135,7 +145,8 @@ func TestSetupOAuth(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if om.audience != "http://127.0.0.1:18122/mcp" || om.scopes != "none" || om.store.Len() != 1 {
+	if om.cfg.Audience != "http://127.0.0.1:18122/mcp" || om.scopes != "none" || om.store.Len() != 1 ||
+		om.cfg.UntypedAccessToken != nil || om.cfg.ProxyFromEnvironment || om.cfg.JWKSURL != "" || om.cfg.Issuer != iss {
 		t.Errorf("defaults: %+v", om)
 	}
 	// Non-default values of every key.
@@ -144,7 +155,8 @@ func TestSetupOAuth(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if om.audience != "arc-mcp-aud" || om.scopes != "arc-mcp arc:read" || !om.untyped || !om.proxyFromEnv || !strings.HasSuffix(om.jwks, "/certs") {
+	if om.cfg.Audience != "arc-mcp-aud" || om.scopes != "arc-mcp arc:read" || om.cfg.UntypedAccessToken == nil || !om.cfg.ProxyFromEnvironment ||
+		om.cfg.JWKSURL != "http://127.0.0.1:18121/realms/arc/protocol/openid-connect/certs" || !strings.HasSuffix(om.jwks, "/certs") {
 		t.Errorf("non-default: %+v", om)
 	}
 	if lines := om.configLog(); len(lines) != 3 || !strings.Contains(lines[2], "--oauth-untyped-tokens") {
@@ -178,4 +190,48 @@ func TestSetupOAuth(t *testing.T) {
 	if _, err := setupOAuth(settings(base...), arcVerify); err == nil || !strings.Contains(err.Error(), "ARC_MCP_OAUTH_SCOPE") {
 		t.Errorf("unknown oauth variable: %v", err)
 	}
+}
+
+func TestOAuthWarnings(t *testing.T) {
+	lo := &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 18122}
+	lan := &net.TCPAddr{IP: net.ParseIP("192.168.1.10"), Port: 18122}
+	cases := []struct {
+		resource string
+		ln       net.Addr
+		anyHost  bool
+		want     []string
+	}{
+		{"http://127.0.0.1:18122/mcp", lo, false, nil},
+		{"https://mcp.example.com/mcp", lan, false, nil},
+		{"https://mcp.example.com/mcp", lo, true, nil},
+		{"https://mcp.example.com/mcp", lo, false, []string{"DNS-rebinding"}},
+		{"https://mcp.example.com/arc/mcp", lan, false, []string{`path "/arc/mcp"`}},
+		{"https://mcp.example.com/arc/mcp", lo, false, []string{`path "/arc/mcp"`, "DNS-rebinding"}},
+	}
+	for _, c := range cases {
+		u, err := oauthgate.ParseResource(c.resource)
+		if err != nil {
+			t.Fatal(err)
+		}
+		g, err := oauthgate.New(oauthgate.Config{Issuer: "https://idp.example", Resource: c.resource, Verifier: nopVerifier{}, Mapping: &oauthgate.Store{}, ArcVerify: func(context.Context, string) (string, error) { return "", nil }})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := (&oauthMode{resourceURL: u, resource: c.resource, gate: g}).warnings(c.ln, c.anyHost)
+		if len(got) != len(c.want) {
+			t.Errorf("%s %v %v: %q", c.resource, c.ln, c.anyHost, got)
+			continue
+		}
+		for i, w := range c.want {
+			if !strings.Contains(got[i], w) {
+				t.Errorf("%s: %q lacks %q", c.resource, got[i], w)
+			}
+		}
+	}
+}
+
+type nopVerifier struct{}
+
+func (nopVerifier) Verify(context.Context, string) (*oauth.Token, error) {
+	return nil, errors.New("no")
 }

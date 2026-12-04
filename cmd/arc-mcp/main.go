@@ -55,7 +55,7 @@ func main() {
 	tlsCert := flag.String("tls-cert", envOrDefault("ARC_MCP_TLS_CERT_FILE", ""), "HTTP transport: TLS certificate file (with --tls-key) to serve HTTPS")
 	tlsKey := flag.String("tls-key", envOrDefault("ARC_MCP_TLS_KEY_FILE", ""), "HTTP transport: TLS key file (with --tls-cert)")
 	maxConcurrent := flag.Int("max-concurrent", envOrDefaultInt("ARC_MCP_MAX_CONCURRENT", defaultMaxConcurrent), "HTTP transport: requests served at once (0 for no limit)")
-	tlsUpstream := flag.Bool("tls-upstream", envBool("ARC_MCP_TLS_UPSTREAM"), "HTTP transport: TLS terminates in front of arc-mcp (a proxy or ingress), so passthrough may listen without --tls-cert")
+	tlsUpstream := flag.Bool("tls-upstream", envBool("ARC_MCP_TLS_UPSTREAM"), "HTTP transport: TLS terminates in front of arc-mcp (a proxy or ingress), so passthrough or oauth may listen without --tls-cert")
 	authMode := flag.String("auth-mode", envOrDefault("ARC_MCP_AUTH_MODE", "static"), "HTTP transport: static (arc-mcp's own Arc token, the default), passthrough (each caller's bearer token is its Arc token) or oauth (OAuth access tokens, each identity mapped to its Arc token)")
 	allowAnyHost := flag.Bool("allow-any-host", envBool("ARC_MCP_ALLOW_ANY_HOST"), "HTTP transport: accept any Host header on a loopback listener (for a TLS proxy on the same host); turns off DNS-rebinding protection")
 	toolGroups := flag.String("tools", envOrDefault("ARC_MCP_TOOLS", tools.DefaultGroups), "Tool groups to serve, comma-separated: data (the default), ops (Arc health and metrics)")
@@ -103,7 +103,7 @@ func main() {
 	case "passthrough":
 		err = checkPassthrough(*transport, *arcToken, *arcURL, *insecureListen)
 	case "oauth":
-		err = checkOAuthMode(*transport, *arcToken, *arcURL, *insecureListen)
+		err = checkOAuthMode(*transport, *arcToken, *arcURL, *insecureListen, flag.Args())
 	}
 	if err == nil && !plan.oauth {
 		err = checkOAuthUnset(flag.CommandLine, *authMode)
@@ -665,8 +665,14 @@ func planFor(mode string) (authPlan, bool) {
 // credential a caller sends, and each identity's Arc token comes from the
 // mapping); no --insecure-listen; an Arc URL without a query string or
 // userinfo, which Arc could take a token from in place of the mapped one.
-func checkOAuthMode(transport, arcTokenFlag, arcURL string, insecureListen bool) error {
+//
+// A positional argument is refused too: "--oauth-untyped-tokens false"
+// sets the flag and ends the flags at "false", so every later flag would
+// be ignored.
+func checkOAuthMode(transport, arcTokenFlag, arcURL string, insecureListen bool, args []string) error {
 	switch {
+	case len(args) > 0:
+		return fmt.Errorf("unexpected argument %q: a boolean flag takes its value as --flag=false", args[0])
 	case transport != "http":
 		return errors.New("--auth-mode oauth needs --transport http: over stdio there is no access token")
 	case os.Getenv("ARC_TOKEN_FILE") != "" || os.Getenv("ARC_TOKEN") != "" || arcTokenFlag != "":

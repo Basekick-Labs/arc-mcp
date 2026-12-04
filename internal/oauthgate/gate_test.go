@@ -31,7 +31,7 @@ var (
 	sigKey  *rsa.PrivateKey
 )
 
-func signingKey(*testing.T) *rsa.PrivateKey {
+func signingKey(testing.TB) *rsa.PrivateKey {
 	keyOnce.Do(func() {
 		var err error
 		if sigKey, err = rsa.GenerateKey(rand.Reader, 2048); err != nil {
@@ -93,6 +93,7 @@ func (f *arcFake) headers() []string {
 }
 
 type gateRig struct {
+	server   *mcp.Server
 	srv      *httptest.Server
 	jwks     *httptest.Server
 	jwksDown atomic.Bool
@@ -109,7 +110,7 @@ const resourcePath = "/mcp"
 // mapping (alice -> arc-alice, bob -> arc-bob), callerauth, the Arc client
 // with mapped tokens, the MCP server with the data and ops tools, and
 // httpserve with the gate, against arcFake.
-func newGateRig(t *testing.T, scopes ...string) *gateRig {
+func newGateRig(t testing.TB, scopes ...string) *gateRig {
 	t.Helper()
 	r := &gateRig{arc: &arcFake{tokens: map[string]int64{"arc-alice": 2, "arc-bob": 3, "arc-carl": 4}}}
 	key := signingKey(t)
@@ -145,13 +146,14 @@ func newGateRig(t *testing.T, scopes ...string) *gateRig {
 	}
 	server := mcp.NewServer(&mcp.Implementation{Name: "arc-mcp", Version: "test"}, nil)
 	tools.RegisterAll(server, client, tools.Groups{Data: true, Ops: true}, 500, 50_000)
+	r.server = server
 	r.srv = httptest.NewServer(httpserve.Handler(server, httpserve.Options{Gate: r.gate.Wrap, WellKnown: r.gate.Metadata(), MaxConcurrent: 16}))
 	t.Cleanup(r.srv.Close)
 	return r
 }
 
 // token signs an access token for sub; edit changes the claims.
-func token(t *testing.T, sub string, edit ...func(map[string]any)) string {
+func token(t testing.TB, sub string, edit ...func(map[string]any)) string {
 	t.Helper()
 	now := time.Now()
 	c := map[string]any{"iss": testIssuer, "sub": sub, "aud": "http://127.0.0.1:18122/mcp", "azp": "mcp-test",
@@ -242,7 +244,6 @@ func TestGateRefusals(t *testing.T) {
 		}
 	}
 	// The key set down: 503 with Retry-After, not a sign-in loop.
-	r.jwksDown.Store(true)
 	r2 := newGateRig(t)
 	r2.jwksDown.Store(true)
 	resp, body := r2.do(t, http.MethodPost, "Bearer "+token(t, "alice-sub"))
@@ -273,7 +274,7 @@ func TestGateRefusals(t *testing.T) {
 		}
 	}
 	for _, want := range []string{"auth=missing", "auth=invalid_token:expired", "auth=invalid_token:wrong_audience", "caller=oauth:sub=carol-sub auth=unmapped",
-		"caller=oauth:sub=carl-sub auth=arc_rejected", "auth=malformed", "auth=invalid_token:wrong_issuer", "auth=invalid_token:malformed"} {
+		"caller=oauth:sub=carl-sub auth=arc_rejected", "auth=malformed", "auth=unavailable:key_fetch_failed", "auth=invalid_token:wrong_issuer", "auth=invalid_token:malformed"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("access log lacks %q:\n%s", want, out)
 		}
@@ -379,7 +380,7 @@ func TestEachIdentityReachesArcWithItsOwnToken(t *testing.T) {
 			}
 		}
 	}
-	if !strings.Contains(logs.String(), "caller=oauth:sub=alice-sub,arc-token:2") {
+	if !strings.Contains(logs.String(), "caller=oauth:arc-token:2,sub=alice-sub") {
 		t.Errorf("access log does not name the caller:\n%s", logs.String()[:min(2000, logs.Len())])
 	}
 }
@@ -506,4 +507,16 @@ func getReq(t *testing.T, u string) *http.Request {
 		t.Fatal(err)
 	}
 	return req
+}
+
+// A subject cannot pass for another field of the access log line.
+func TestSubjectEscapedInTheLog(t *testing.T) {
+	logs := captureLog(t)
+	r := newGateRig(t)
+	if resp, _ := r.do(t, http.MethodPost, "Bearer "+token(t, "mallory,name=admin,arc-token:1%")); resp.StatusCode != 403 {
+		t.Fatalf("%d", resp.StatusCode)
+	}
+	if !strings.Contains(logs.String(), "caller=oauth:sub=mallory%2Cname%3Dadmin%2Carc-token:1%25 auth=unmapped") {
+		t.Errorf("log: %s", logs)
+	}
 }

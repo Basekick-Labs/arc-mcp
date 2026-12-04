@@ -157,8 +157,10 @@ func walk(dec *json.Decoder, depth int, keys map[string]bool) error {
 				return err
 			}
 		}
-		_, err := dec.Token()
-		return err
+		if _, err := dec.Token(); err != nil {
+			return errors.New("not a mapping: invalid JSON")
+		}
+		return nil
 	case !isDelim:
 		return nil
 	case d != '{':
@@ -186,8 +188,10 @@ func walk(dec *json.Decoder, depth int, keys map[string]bool) error {
 			return err
 		}
 	}
-	_, err = dec.Token()
-	return err
+	if _, err := dec.Token(); err != nil {
+		return errors.New("not a mapping: invalid JSON")
+	}
+	return nil
 }
 
 // Store holds the current mapping and keeps it in step with the file:
@@ -196,16 +200,18 @@ func walk(dec *json.Decoder, depth int, keys map[string]bool) error {
 // on: deleting it revokes everyone. When it cannot be used (unreadable,
 // wrong permissions, not a valid mapping), the last good mapping stays for
 // at most MaxStale after it was last read good, then nobody is mapped; the
-// error is logged on every poll until the file is fixed.
+// error is logged on every poll until the file is fixed. Lookup enforces
+// MaxStale itself, so a reload that never returns (a hung mount) cannot
+// keep the last good mapping in force past it.
 type Store struct {
 	path, issuer string
 	cur          atomic.Pointer[Mapping]
 	now          func() time.Time
+	lastGood     atomic.Int64 // UnixNano of the last time the file read as a good mapping
 
-	mu       sync.Mutex // serializes reloads
-	curHash  [32]byte   // content of the file cur came from; zero when cur is a fallback
-	lastGood time.Time  // last time the file read as a good mapping
-	failing  bool
+	mu      sync.Mutex // serializes reloads
+	curHash [32]byte   // content of the file cur came from; zero when cur is a fallback
+	failing bool
 }
 
 // MaxStale bounds how long a broken mapping file leaves the last good
@@ -222,12 +228,17 @@ func LoadStore(path, issuer string) (*Store, error) {
 		return nil, err
 	}
 	s.cur.Store(m)
-	s.curHash, s.lastGood = h, s.now()
+	s.curHash = h
+	s.lastGood.Store(s.now().UnixNano())
 	return s, nil
 }
 
-// Lookup returns the identity mapped to subject.
+// Lookup returns the identity mapped to subject; nobody once the file has
+// not read good for MaxStale.
 func (s *Store) Lookup(subject string) (Identity, bool) {
+	if s.now().Sub(time.Unix(0, s.lastGood.Load())) >= MaxStale {
+		return Identity{}, false
+	}
 	id, ok := s.cur.Load().bySubject[subject]
 	return id, ok
 }
@@ -243,18 +254,18 @@ func (s *Store) Reload() {
 	m, h, err := loadFile(s.path, s.issuer)
 	switch {
 	case err == nil:
-		s.lastGood = now
+		s.lastGood.Store(now.UnixNano())
 		if h == s.curHash && !s.failing {
 			return
 		}
 		s.cur.Store(m)
 		s.curHash, s.failing = h, false
 		log.Printf("oauth mapping loaded: %d identities", m.Len())
-	case errors.Is(err, fs.ErrNotExist):
+	case errors.Is(err, errGone):
 		s.cur.Store(nobody)
 		s.curHash, s.failing = [32]byte{}, true
 		log.Printf("ERROR: oauth mapping: the file %s is gone: nobody is mapped until it is back", s.path)
-	case now.Sub(s.lastGood) >= MaxStale:
+	case now.Sub(time.Unix(0, s.lastGood.Load())) >= MaxStale:
 		s.cur.Store(nobody)
 		s.curHash, s.failing = [32]byte{}, true
 		log.Printf("ERROR: oauth mapping: %v; the last good mapping is over %s old, so nobody is mapped until the file is fixed", err, MaxStale)
@@ -280,11 +291,23 @@ func (s *Store) Run(ctx context.Context, hup <-chan os.Signal) {
 	}
 }
 
-// loadFile opens path, checks the opened file (checkFile), reads at most
+// errGone is a mapping file that does not exist: only opening it says
+// so. A path that vanishes while the opened file is checked (a Secret
+// volume swapping its data directory) is an ordinary failed reload.
+var errGone = errors.New("the mapping file does not exist")
+
+// checkFileFn is checkFile; a test replaces it.
+var checkFileFn = checkFile
+
+// loadFile opens path (openFile: a FIFO or device fails instead of
+// blocking), checks the opened file (checkFile), reads at most
 // maxMappingBytes and parses it.
 func loadFile(path, issuer string) (*Mapping, [32]byte, error) {
 	var none [32]byte
-	f, err := os.Open(path) //nolint:gosec // #nosec G304 -- the operator's --oauth-mapping-file
+	f, err := openFile(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, none, errGone
+	}
 	if err != nil {
 		return nil, none, fmt.Errorf("opening the mapping file: %w", err)
 	}
@@ -296,7 +319,7 @@ func loadFile(path, issuer string) (*Mapping, [32]byte, error) {
 	if !fi.Mode().IsRegular() {
 		return nil, none, errors.New("the mapping file is not a regular file")
 	}
-	if err := checkFile(path, fi); err != nil {
+	if err := checkFileFn(path, fi); err != nil {
 		return nil, none, err
 	}
 	data, err := io.ReadAll(io.LimitReader(f, maxMappingBytes+1))

@@ -2,10 +2,14 @@ package oauthgate
 
 import (
 	"bytes"
+	"context"
+	"fmt"
+	"io/fs"
 	"log"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -66,7 +70,7 @@ func TestParseMapping(t *testing.T) {
 }
 
 // writeMapping writes a mapping of subject -> token pairs at path, mode 0600.
-func writeMapping(t *testing.T, path string, pairs ...string) {
+func writeMapping(t testing.TB, path string, pairs ...string) {
 	t.Helper()
 	var ids []string
 	for i := 0; i+1 < len(pairs); i += 2 {
@@ -184,5 +188,82 @@ func TestLoadStoreRefusesABadFile(t *testing.T) {
 	}
 	if _, err := LoadStore(dir, testIssuer); err == nil {
 		t.Error("a directory accepted")
+	}
+}
+
+// Only a file that cannot be opened because it does not exist is "gone":
+// a path that vanishes while the opened file is checked (a Secret volume
+// swapping its data directory) keeps the last good mapping.
+func TestStoreVanishingPathIsNotGone(t *testing.T) {
+	_ = captureLog(t)
+	path := filepath.Join(t.TempDir(), "m.json")
+	writeMapping(t, path, "s1", "t1")
+	s, err := LoadStore(path, testIssuer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkFileFn = func(string, os.FileInfo) error {
+		return fmt.Errorf("checking the mapping file's directory: %w", fs.ErrNotExist)
+	}
+	t.Cleanup(func() { checkFileFn = checkFile })
+	s.Reload()
+	if _, ok := s.Lookup("s1"); !ok {
+		t.Fatal("a vanishing directory unmapped everyone")
+	}
+	checkFileFn = checkFile
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	s.Reload()
+	if _, ok := s.Lookup("s1"); ok {
+		t.Fatal("a missing file still maps s1")
+	}
+}
+
+// Lookup itself stops answering once the file has not read good for
+// MaxStale, whether or not a reload ever returns.
+func TestLookupEnforcesMaxStale(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "m.json")
+	writeMapping(t, path, "s1", "t1")
+	s, err := LoadStore(path, testIssuer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clk := time.Now()
+	s.now = func() time.Time { return clk }
+	clk = clk.Add(MaxStale - time.Second)
+	if _, ok := s.Lookup("s1"); !ok {
+		t.Fatal("unmapped before MaxStale")
+	}
+	clk = clk.Add(time.Second)
+	if _, ok := s.Lookup("s1"); ok {
+		t.Fatal("still mapped at MaxStale with no good read")
+	}
+}
+
+// Run reloads on every signal value, and stops with its context.
+func TestStoreRunReloadsOnSignal(t *testing.T) {
+	_ = captureLog(t)
+	path := filepath.Join(t.TempDir(), "m.json")
+	writeMapping(t, path, "s1", "t1")
+	s, err := LoadStore(path, testIssuer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	hup := make(chan os.Signal)
+	done := make(chan struct{})
+	go func() { s.Run(ctx, hup); close(done) }()
+	writeMapping(t, path, "s2", "t2")
+	hup <- syscall.SIGHUP // unbuffered: received once Run is waiting
+	hup <- syscall.SIGHUP // ...and the first reload has finished
+	if _, ok := s.Lookup("s2"); !ok {
+		t.Fatal("SIGHUP did not reload")
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run did not stop with its context")
 	}
 }
