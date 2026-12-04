@@ -456,15 +456,31 @@ func TestMetadata(t *testing.T) {
 	if resp.StatusCode != 405 {
 		t.Errorf("POST: %d", resp.StatusCode)
 	}
-	// A browser's preflight for the metadata.
+	// A browser's preflight for the metadata: a browser-hosted client
+	// sends MCP-Protocol-Version, so the preflight asks for it.
 	req, _ = http.NewRequestWithContext(t.Context(), http.MethodOptions, r.srv.URL+"/.well-known/oauth-protected-resource/mcp", nil)
+	req.Header.Set("Origin", "https://client.example")
+	req.Header.Set("Access-Control-Request-Method", "GET")
+	req.Header.Set("Access-Control-Request-Headers", "mcp-protocol-version")
 	resp, err = r.srv.Client().Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}
 	_ = resp.Body.Close()
-	if resp.StatusCode != 204 || resp.Header.Get("Access-Control-Allow-Origin") != "*" || resp.Header.Get("Access-Control-Allow-Methods") != "GET, OPTIONS" {
+	if resp.StatusCode != 204 || resp.Header.Get("Access-Control-Allow-Origin") != "*" ||
+		resp.Header.Get("Access-Control-Allow-Methods") != "GET, HEAD, OPTIONS" ||
+		resp.Header.Get("Access-Control-Allow-Headers") != "MCP-Protocol-Version" {
 		t.Errorf("OPTIONS: %d %v", resp.StatusCode, resp.Header)
+	}
+	// HEAD answers like GET, without a body, with the same CORS headers.
+	req, _ = http.NewRequestWithContext(t.Context(), http.MethodHead, r.srv.URL+"/.well-known/oauth-protected-resource/mcp", nil)
+	resp, err = r.srv.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != 200 || resp.Header.Get("Content-Type") != "application/json" || resp.Header.Get("Access-Control-Allow-Origin") != "*" {
+		t.Errorf("HEAD: %d %v", resp.StatusCode, resp.Header)
 	}
 	// Liveness stays open; the old paths still answer 410.
 	for p, status := range map[string]int{"/healthz": 200, "/sse": 410, "/message": 410, "/": 404, "/mcp/x": 404} {
@@ -529,5 +545,53 @@ func TestSubjectEscapedInTheLog(t *testing.T) {
 	}
 	if !strings.Contains(logs.String(), "caller=oauth:sub=mallory%2Cname%3Dadmin%2Carc-token:1%25 auth=unmapped") {
 		t.Errorf("log: %s", logs)
+	}
+}
+
+// TestMCPRefusesCrossOrigin pins what the guide says about browser
+// clients: /mcp has no CORS. A preflight gets the gate's 401, and a
+// cross-origin request is refused even with a valid token (the MCP SDK's
+// cross-site request protection, on unless MCPGODEBUG turns it off), while
+// the same request from a non-browser client (no Origin) is served.
+func TestMCPRefusesCrossOrigin(t *testing.T) {
+	r := newGateRig(t)
+	pre, _ := http.NewRequestWithContext(t.Context(), http.MethodOptions, r.srv.URL+httpserve.Path, nil)
+	pre.Header.Set("Origin", "https://evil.example")
+	pre.Header.Set("Access-Control-Request-Method", "POST")
+	pre.Header.Set("Access-Control-Request-Headers", "authorization, content-type")
+	resp, err := r.srv.Client().Do(pre)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != 401 || resp.Header.Get("Access-Control-Allow-Origin") != "" || resp.Header.Get("Access-Control-Allow-Headers") != "" {
+		t.Errorf("preflight: %d %v, want 401 and no CORS", resp.StatusCode, resp.Header)
+	}
+	for _, c := range []struct {
+		name, origin, site string
+		status             int
+	}{
+		{"cross-site fetch", "https://evil.example", "cross-site", 403},
+		{"origin without fetch metadata", "https://evil.example", "", 403},
+		{"no origin", "", "", 200},
+	} {
+		req, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, r.srv.URL+httpserve.Path, strings.NewReader(callBody))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json, text/event-stream")
+		req.Header.Set("Authorization", "Bearer "+token(t, "alice-sub"))
+		if c.origin != "" {
+			req.Header.Set("Origin", c.origin)
+		}
+		if c.site != "" {
+			req.Header.Set("Sec-Fetch-Site", c.site)
+		}
+		resp, err := r.srv.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != c.status || resp.Header.Get("Access-Control-Allow-Origin") != "" {
+			t.Errorf("%s: %d %v, want %d and no CORS", c.name, resp.StatusCode, resp.Header, c.status)
+		}
 	}
 }

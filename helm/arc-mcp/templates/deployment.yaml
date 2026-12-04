@@ -5,8 +5,22 @@ gone; fail with the way forward rather than ignore them.
 */}}
 {{- $insecureListen := eq (toString .Values.http.insecureListen) "true" }}
 {{- $passthrough := eq (toString .Values.auth.mode) "passthrough" }}
-{{- if not (has (toString .Values.auth.mode) (list "static" "passthrough")) }}
-{{- fail "auth.mode is static or passthrough" }}
+{{- $oauth := eq (toString .Values.auth.mode) "oauth" }}
+{{- if not (has (toString .Values.auth.mode) (list "static" "passthrough" "oauth")) }}
+{{- fail "auth.mode is static, passthrough or oauth" }}
+{{- end }}
+{{- $o := .Values.oauth | default dict }}
+{{- $oauthMappingName := dig "mappingSecretRef" "name" "" $o }}
+{{- $oauthMappingKey := dig "mappingSecretRef" "key" "mapping.json" $o | default "mapping.json" }}
+{{- $oauthUntyped := eq (toString (dig "untypedTokens" false $o)) "true" }}
+{{- $oauthProxy := eq (toString (dig "proxyFromEnv" false $o)) "true" }}
+{{- $oauthSet := list }}
+{{- range $k := list "issuer" "resource" "audience" "jwksUrl" "scopes" }}{{ if dig $k "" $o }}{{ $oauthSet = append $oauthSet (printf "oauth.%s" $k) }}{{ end }}{{ end }}
+{{- if $oauthMappingName }}{{ $oauthSet = append $oauthSet "oauth.mappingSecretRef.name" }}{{ end }}
+{{- if $oauthUntyped }}{{ $oauthSet = append $oauthSet "oauth.untypedTokens" }}{{ end }}
+{{- if $oauthProxy }}{{ $oauthSet = append $oauthSet "oauth.proxyFromEnv" }}{{ end }}
+{{- if and $oauthSet (not $oauth) }}
+{{- fail (printf "%s set but auth.mode is %s: the oauth.* values apply only to auth.mode=oauth (set it, or unset them)." (join ", " $oauthSet) (toString .Values.auth.mode)) }}
 {{- end }}
 {{- if .Values.gateway }}
 {{- fail "gateway.* values were removed: arc-mcp now serves MCP over Streamable HTTP itself, at /mcp (clients that used /sse must switch). Remove gateway.* (with helm upgrade --reuse-values, use --reset-then-reuse-values instead) and set http.tokenSecretRef.name or http.insecureListen. See \"Remote access over HTTP\" in the arc-mcp README." }}
@@ -22,9 +36,35 @@ gone; fail with the way forward rather than ignore them.
 {{- if and (not (hasPrefix "https://" .Values.arc.url)) (ne (toString .Values.arc.insecure) "true") }}
 {{- fail "auth.mode=passthrough sends callers' tokens to arc.url: use an https:// arc.url, or set arc.insecure=true for a plain-HTTP Arc inside the cluster." }}
 {{- end }}
+{{- else if $oauth }}
+{{- if or .Values.arc.token .Values.arc.tokenSecretRef.name .Values.http.tokenSecretRef.name $insecureListen }}
+{{- fail "auth.mode=oauth queries Arc with the Arc token each identity maps to and authenticates callers with access tokens: unset arc.token, arc.tokenSecretRef.name, http.tokenSecretRef.name and http.insecureListen." }}
+{{- end }}
+{{- if or (not (dig "issuer" "" $o)) (not (dig "resource" "" $o)) (not $oauthMappingName) }}
+{{- fail "auth.mode=oauth needs oauth.issuer (the authorization server's issuer), oauth.resource (arc-mcp's public MCP URL) and oauth.mappingSecretRef.name (a Secret holding the mapping file)." }}
+{{- end }}
+{{- if or (not (regexMatch "^[-._a-zA-Z0-9]+$" $oauthMappingKey)) (hasPrefix ".." $oauthMappingKey) }}
+{{- fail "oauth.mappingSecretRef.key must be a Secret key: letters, digits, '-', '_' and '.', not starting with '..'." }}
+{{- end }}
+{{- if and (not .Values.http.tlsSecretName) (not $tlsUpstream) }}
+{{- fail "auth.mode=oauth: every request carries an access token, so serve TLS (http.tlsSecretName) or set http.tlsUpstream=true when your ingress terminates TLS." }}
+{{- end }}
+{{- if and (not (hasPrefix "https://" .Values.arc.url)) (ne (toString .Values.arc.insecure) "true") }}
+{{- fail "auth.mode=oauth sends the mapped Arc tokens to arc.url: use an https:// arc.url, or set arc.insecure=true for a plain-HTTP Arc inside the cluster." }}
+{{- end }}
+{{- $arcURL := urlParse (toString .Values.arc.url) }}
+{{- if or $arcURL.query $arcURL.userinfo }}
+{{- fail "auth.mode=oauth: arc.url must not carry a query string or userinfo (Arc could read a token from them instead of the mapped one)." }}
+{{- end }}
+{{- range $k := list "issuer" "resource" "jwksUrl" }}
+{{- $v := toString (dig $k "" $o) }}
+{{- if and $v (not (hasPrefix "https://" (lower $v))) }}
+{{- fail (printf "oauth.%s must be an https:// URL: tokens, metadata and keys are trusted only over TLS." $k) }}
+{{- end }}
+{{- end }}
 {{- else }}
 {{- if and (not .Values.http.tokenSecretRef.name) (not $insecureListen) }}
-{{- fail "set http.tokenSecretRef.name to a Secret holding the bearer token MCP clients send, or http.insecureListen=true to serve without one (anyone who can reach the Service then queries Arc with arc-mcp's token), or auth.mode=passthrough." }}
+{{- fail "set http.tokenSecretRef.name to a Secret holding the bearer token MCP clients send, or http.insecureListen=true to serve without one (anyone who can reach the Service then queries Arc with arc-mcp's token), or auth.mode=passthrough or oauth." }}
 {{- end }}
 {{- end }}
 apiVersion: apps/v1
@@ -55,6 +95,9 @@ spec:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       serviceAccountName: {{ include "arc-mcp.serviceAccountName" . }}
+      {{- /* Service links put <SERVICE>_* variables in the pod for every
+             Service in the namespace; arc-mcp reads none of them. */}}
+      enableServiceLinks: {{ ne (toString .Values.enableServiceLinks) "true" | ternary false true }}
       securityContext:
         {{- toYaml .Values.podSecurityContext | nindent 8 }}
       terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
@@ -87,12 +130,40 @@ spec:
           env:
             - name: ARC_URL
               value: {{ .Values.arc.url | quote }}
-            {{- if $passthrough }}
+            {{- if or $passthrough $oauth }}
             - name: ARC_MCP_AUTH_MODE
-              value: "passthrough"
+              value: {{ ternary "oauth" "passthrough" $oauth | quote }}
             {{- if $tlsUpstream }}
             - name: ARC_MCP_TLS_UPSTREAM
               value: "true"
+            {{- end }}
+            {{- if $oauth }}
+            - name: ARC_MCP_OAUTH_ISSUER
+              value: {{ $o.issuer | quote }}
+            - name: ARC_MCP_OAUTH_RESOURCE
+              value: {{ $o.resource | quote }}
+            {{- with $o.audience }}
+            - name: ARC_MCP_OAUTH_AUDIENCE
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with $o.jwksUrl }}
+            - name: ARC_MCP_OAUTH_JWKS_URL
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with $o.scopes }}
+            - name: ARC_MCP_OAUTH_SCOPES
+              value: {{ . | quote }}
+            {{- end }}
+            - name: ARC_MCP_OAUTH_MAPPING_FILE
+              value: "/etc/arc-mcp/oauth/{{ $oauthMappingKey }}"
+            {{- if $oauthUntyped }}
+            - name: ARC_MCP_OAUTH_UNTYPED_TOKENS
+              value: "true"
+            {{- end }}
+            {{- if $oauthProxy }}
+            - name: ARC_MCP_OAUTH_PROXY_FROM_ENV
+              value: "true"
+            {{- end }}
             {{- end }}
             {{- else }}
             - name: ARC_TOKEN
@@ -111,7 +182,7 @@ spec:
             {{- if .Values.http.tokenSecretRef.name }}
             - name: ARC_MCP_HTTP_TOKEN_FILE
               value: "/etc/arc-mcp/http-token/{{ default "token" .Values.http.tokenSecretRef.key }}"
-            {{- else if not $passthrough }}
+            {{- else if not (or $passthrough $oauth) }}
             - name: ARC_MCP_INSECURE_LISTEN
               value: "true"
             {{- end }}
@@ -138,7 +209,7 @@ spec:
             {{- toYaml . | nindent 12 }}
             {{- end }}
           {{- end }}
-          {{- if or .Values.http.tokenSecretRef.name .Values.http.tlsSecretName }}
+          {{- if or .Values.http.tokenSecretRef.name .Values.http.tlsSecretName $oauth }}
           volumeMounts:
             {{- if .Values.http.tokenSecretRef.name }}
             - name: http-token
@@ -150,12 +221,19 @@ spec:
               mountPath: /etc/arc-mcp/tls
               readOnly: true
             {{- end }}
+            {{- if $oauth }}
+            {{- /* A directory mount, never subPath: a subPath file does not
+                   receive the Secret's updates. */}}
+            - name: oauth-mapping
+              mountPath: /etc/arc-mcp/oauth
+              readOnly: true
+            {{- end }}
           {{- end }}
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
           securityContext:
             {{- toYaml .Values.securityContext | nindent 12 }}
-      {{- if or .Values.http.tokenSecretRef.name .Values.http.tlsSecretName }}
+      {{- if or .Values.http.tokenSecretRef.name .Values.http.tlsSecretName $oauth }}
       volumes:
         {{- if .Values.http.tokenSecretRef.name }}
         - name: http-token
@@ -169,6 +247,17 @@ spec:
         - name: tls
           secret:
             secretName: {{ .Values.http.tlsSecretName }}
+        {{- end }}
+        {{- if $oauth }}
+        {{- /* 0440: arc-mcp refuses a mapping file others can read; the
+               files are root's and readable through the pod's fsGroup. */}}
+        - name: oauth-mapping
+          secret:
+            secretName: {{ $oauthMappingName }}
+            defaultMode: 0440
+            items:
+              - key: {{ $oauthMappingKey }}
+                path: {{ $oauthMappingKey }}
         {{- end }}
       {{- end }}
       {{- with .Values.nodeSelector }}
