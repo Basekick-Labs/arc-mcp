@@ -88,6 +88,12 @@ func (f *arcFake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write(b)
 		return
 	}
+	if r.URL.Path == "/api/v1/compaction/history" {
+		// One job, named after the token Arc saw, for the cycle asked.
+		b, _ := json.Marshal(map[string]any{"cycle_id": r.URL.Query().Get("cycle_id"), "recent_jobs": []any{map[string]any{"id": "job-of-" + tok}}})
+		_, _ = w.Write(b)
+		return
+	}
 	f.queries.Add(1)
 	b, _ := json.Marshal(map[string]any{"success": true, "columns": []string{"token"}, "data": [][]any{{"seen:" + tok}}, "row_count": 1})
 	_, _ = w.Write(b)
@@ -115,8 +121,8 @@ const resourcePath = "/mcp"
 
 // newGateRig is the oauth mode end to end: a JWKS, the verifier, a
 // mapping (alice -> arc-alice, bob -> arc-bob), callerauth, the Arc client
-// with mapped tokens, the MCP server with the data, ops and enterprise
-// tools, and
+// with mapped tokens, the MCP server with the data, ops, enterprise and
+// admin tools, and
 // httpserve with the gate, against arcFake.
 func newGateRig(t testing.TB, scopes ...string) *gateRig {
 	t.Helper()
@@ -153,7 +159,7 @@ func newGateRig(t testing.TB, scopes ...string) *gateRig {
 		t.Fatal(err)
 	}
 	server := mcp.NewServer(&mcp.Implementation{Name: "arc-mcp", Version: "test"}, nil)
-	tools.RegisterAll(server, client, tools.Groups{Data: true, Ops: true, Enterprise: true}, 500, 50_000)
+	tools.RegisterAll(server, client, tools.Groups{Data: true, Ops: true, Enterprise: true, Admin: true}, 500, 50_000)
 	r.server = server
 	r.srv = httptest.NewServer(httpserve.Handler(server, httpserve.Options{Gate: r.gate.Wrap, WellKnown: r.gate.Metadata(), MaxConcurrent: 16}))
 	t.Cleanup(r.srv.Close)
@@ -306,11 +312,12 @@ func TestGateScopes(t *testing.T) {
 	}
 }
 
-// Many identities at once, data, ops and enterprise tools: each request
-// reaches Arc with exactly its own mapped token, and the access token never
-// does. Each identity's arc_enterprise nodes call carries its own role
-// filter to Arc, so a call that went out with the other identity's token
-// shows as that filter next to the wrong token.
+// Many identities at once, data, ops, enterprise and admin tools: each
+// request reaches Arc with exactly its own mapped token, and the access
+// token never does. Each identity's arc_enterprise nodes call and
+// arc_storage compaction_history call carry its own role filter or cycle id
+// to Arc, so a call that went out with the other identity's token shows as
+// that filter next to the wrong token.
 func TestEachIdentityReachesArcWithItsOwnToken(t *testing.T) {
 	logs := captureLog(t)
 	r := newGateRig(t)
@@ -359,9 +366,18 @@ func TestEachIdentityReachesArcWithItsOwnToken(t *testing.T) {
 			case res.IsError || !strings.Contains(fmt.Sprint(res.StructuredContent), "node-of-"+users[sub]):
 				errs <- fmt.Sprintf("%s: arc_enterprise nodes answered %v", sub, res.StructuredContent)
 			}
+			cycle := map[string]int{"alice-sub": 1, "bob-sub": 2}[sub]
+			res, err = cs.CallTool(t.Context(), &mcp.CallToolParams{Name: "arc_storage", Arguments: map[string]any{"view": "compaction_history", "cycle_id": cycle}})
+			switch {
+			case err != nil:
+				errs <- err.Error()
+			case res.IsError || !strings.Contains(fmt.Sprint(res.StructuredContent), "job-of-"+users[sub]):
+				errs <- fmt.Sprintf("%s: arc_storage compaction_history answered %v", sub, res.StructuredContent)
+			}
 			for _, ops := range []*mcp.CallToolParams{
 				{Name: "arc_health"}, {Name: "arc_metrics", Arguments: map[string]any{"family": "memory"}},
 				{Name: "arc_enterprise", Arguments: map[string]any{"view": "capabilities"}},
+				{Name: "arc_storage", Arguments: map[string]any{"view": "compaction_status"}},
 			} {
 				res, err := cs.CallTool(t.Context(), ops)
 				switch {
@@ -393,7 +409,7 @@ func TestEachIdentityReachesArcWithItsOwnToken(t *testing.T) {
 	}
 	marked := map[string]int{}
 	for h := range paths {
-		for marker, tok := range map[string]string{"role=writer": "arc-alice", "role=reader": "arc-bob"} {
+		for marker, tok := range map[string]string{"role=writer": "arc-alice", "role=reader": "arc-bob", "cycle_id=1&": "arc-alice", "cycle_id=2&": "arc-bob"} {
 			if strings.Contains(h, marker) {
 				marked[marker]++
 				if !strings.HasSuffix(h, " "+tok) {
@@ -402,10 +418,12 @@ func TestEachIdentityReachesArcWithItsOwnToken(t *testing.T) {
 			}
 		}
 	}
-	if marked["role=writer"] == 0 || marked["role=reader"] == 0 {
-		t.Errorf("the nodes calls' filters never reached Arc: %v", paths)
+	for _, m := range []string{"role=writer", "role=reader", "cycle_id=1&", "cycle_id=2&"} {
+		if marked[m] == 0 {
+			t.Errorf("%s never reached Arc: %v", m, paths)
+		}
 	}
-	for _, want := range []string{"/api/v1/query", "/health", "/ready", "/api/v1/metrics/memory", "/api/v1/cluster ", "/api/v1/schedulers", "/api/v1/cluster/nodes?role="} {
+	for _, want := range []string{"/api/v1/query", "/health", "/ready", "/api/v1/metrics/memory", "/api/v1/cluster ", "/api/v1/schedulers", "/api/v1/cluster/nodes?role=", "/api/v1/compaction/history?cycle_id=", "/api/v1/compaction/status"} {
 		for _, tok := range []string{"arc-alice", "arc-bob"} {
 			found := false
 			for p := range paths {

@@ -247,11 +247,7 @@ func readStorage(ctx context.Context, client *arc.Client, args StorageArgs, maxC
 		res.State, res.Reason = view.notServed, view.notServedText
 		return plain(res)
 	case arc.AdminRequired(err):
-		who := "This server's Arc token"
-		if client.Passthrough() {
-			who = "Your Arc token"
-		}
-		res.State, res.Reason = stateNeedsAdmin, who+" lacks the admin permission, which Arc requires for "+view.route+". Ask the user for an admin token."
+		res.State, res.Reason = stateNeedsAdmin, needsAdminText(client, view.route)
 		return plain(res)
 	case arc.LicenceRefused(err):
 		res.State, res.Reason = stateNotLicensed, "Arc's licence no longer covers "+view.route+" (it lapsed after Arc started)."
@@ -311,6 +307,19 @@ func readStorage(ctx context.Context, client *arc.Client, args StorageArgs, maxC
 		}
 		r.Data, r.Returned, r.Truncated = d, &k, k < len(items)
 	}, maxChars)
+}
+
+// needsAdminText says whose Arc token lacks admin, and who can change it:
+// in oauth the token is the one this server's mapping gives the user, so
+// only the operator can, and signing in again does not help.
+func needsAdminText(client *arc.Client, route string) string {
+	switch {
+	case client.MappedTokens():
+		return "The Arc token this server maps the user's sign-in to lacks the admin permission, which Arc requires for " + route + ". Signing in again will not help: ask the user to have this server's operator map them to an admin token."
+	case client.Passthrough():
+		return "Your Arc token lacks the admin permission, which Arc requires for " + route + ". Ask the user for an admin token."
+	}
+	return "This server's Arc token lacks the admin permission, which Arc requires for " + route + ". Ask the user for an admin token."
 }
 
 // tieringFiles answers tiering_files. Arc up to 26.09.4 ignores tier when

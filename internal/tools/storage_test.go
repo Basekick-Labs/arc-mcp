@@ -10,7 +10,9 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
+	"github.com/basekick-labs/arc-mcp/internal/arc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -641,5 +643,29 @@ func TestStorage_ClusterFilesCutWithoutPath(t *testing.T) {
 	cs := stSession(t, fake, opsOpts{maxChars: 4000})
 	if _, text, isErr := callStorage(t, cs, map[string]any{"view": "cluster_files"}); !isErr || !strings.Contains(text, "unexpected") {
 		t.Errorf("a cut page without paths: %s", text)
+	}
+}
+
+// needs_admin names whose token lacks admin and who can fix it: in oauth
+// the mapping decides, so the user is sent to the operator.
+func TestStorage_NeedsAdminTextPerMode(t *testing.T) {
+	static := arc.NewClient("http://127.0.0.1:1", "tok", time.Second)
+	passthrough := arc.NewClient("http://127.0.0.1:1", "", time.Second)
+	passthrough.EnablePassthrough(nil)
+	mapped := arc.NewClient("http://127.0.0.1:1", "", time.Second)
+	mapped.EnableMappedTokens(nil)
+	for _, tt := range []struct {
+		name         string
+		client       *arc.Client
+		want, wantNo string
+	}{
+		{"static", static, "This server's Arc token lacks the admin permission", "operator"},
+		{"passthrough", passthrough, "Your Arc token lacks the admin permission", "operator"},
+		{"oauth", mapped, "this server's operator map them to an admin token", "Your Arc token"},
+	} {
+		got := needsAdminText(tt.client, "/api/v1/compaction/status")
+		if !strings.Contains(got, tt.want) || strings.Contains(got, tt.wantNo) || !strings.Contains(got, "/api/v1/compaction/status") {
+			t.Errorf("%s: %q", tt.name, got)
+		}
 	}
 }
