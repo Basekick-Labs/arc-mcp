@@ -13,7 +13,7 @@ import (
 // discoveryURLs are the metadata documents that may describe issuer, in the
 // order the MCP authorization spec gives clients: RFC 8414 path insertion,
 // OpenID Connect Discovery 1.0 path insertion, then the OpenID Connect
-// append form (the only one a Keycloak realm issuer answers). The issuer's
+// append form (the one form every OIDC provider must answer). The issuer's
 // terminating "/" is removed before "/.well-known/" goes in (RFC 8414
 // §3.1); the issuer itself is still compared with its slash.
 func discoveryURLs(issuer string) ([]string, error) {

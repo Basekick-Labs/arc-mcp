@@ -92,7 +92,7 @@ func discoverRig(t *testing.T, m *metadataIDP, p string) (*Verifier, string) {
 }
 
 func TestDiscovery(t *testing.T) {
-	t.Run("keycloak: only the append form answers", func(t *testing.T) {
+	t.Run("only the OIDC append form answers", func(t *testing.T) {
 		m := newMetadataIDP(t)
 		v, iss := discoverRig(t, m, "/realms/arc")
 		m.set("/realms/arc/.well-known/openid-configuration", map[string]any{"issuer": iss, "jwks_uri": m.srv.URL + "/keys"})
