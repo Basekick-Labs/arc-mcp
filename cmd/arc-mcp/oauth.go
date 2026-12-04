@@ -190,9 +190,13 @@ func (o *oauthMode) watchMapping() {
 	go o.store.Run(context.Background(), hup)
 }
 
-// loadKeys fetches the authorization server's keys before serving, so the
-// first callers do not wait on it. A failure is logged and does not stop
-// the start: requests with a token get 503 until the keys load.
+// loadKeys fetches the authorization server's keys as serving starts, so
+// the first callers seldom wait on it. It runs beside the server, never
+// before it: an authorization server that does not answer must not hold
+// /healthz (and a liveness probe) for the fetch budget. A failure is
+// logged: requests with a token get 503 until the keys load. A request
+// that arrives first shares the same fetch (the key cache runs one at a
+// time).
 func (o *oauthMode) loadKeys() {
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()

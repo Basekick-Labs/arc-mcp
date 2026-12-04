@@ -77,7 +77,7 @@ func (f *arcFake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.WriteString(w, `{"success":false,"error":"Invalid or expired token"}`)
 		return
 	}
-	if r.URL.Path == "/health" || strings.HasPrefix(r.URL.Path, "/api/v1/metrics") {
+	if r.URL.Path == "/health" || r.URL.Path == "/ready" || strings.HasPrefix(r.URL.Path, "/api/v1/metrics") {
 		_, _ = io.WriteString(w, `{"status":"ok"}`)
 		return
 	}
@@ -339,8 +339,14 @@ func TestEachIdentityReachesArcWithItsOwnToken(t *testing.T) {
 			if !strings.Contains(text, "seen:"+users[sub]) {
 				errs <- sub + " got " + text
 			}
-			if _, err := cs.CallTool(t.Context(), &mcp.CallToolParams{Name: "arc_health"}); err != nil {
-				errs <- err.Error()
+			for _, ops := range []*mcp.CallToolParams{{Name: "arc_health"}, {Name: "arc_metrics", Arguments: map[string]any{"family": "memory"}}} {
+				res, err := cs.CallTool(t.Context(), ops)
+				switch {
+				case err != nil:
+					errs <- err.Error()
+				case res.IsError:
+					errs <- sub + ": " + ops.Name + " failed"
+				}
 			}
 		}()
 	}
@@ -349,14 +355,27 @@ func TestEachIdentityReachesArcWithItsOwnToken(t *testing.T) {
 	for e := range errs {
 		t.Error(e)
 	}
+	paths := map[string]bool{}
 	for _, h := range r.arc.headers() {
+		paths[h] = true
 		_, tok, _ := strings.Cut(h, " ")
-		if tok != "" && tok != "arc-alice" && tok != "arc-bob" {
+		if tok != "arc-alice" && tok != "arc-bob" {
 			t.Errorf("Arc saw %q", h)
 		}
 		for _, j := range jwts {
 			if strings.Contains(h, j[:20]) {
 				t.Errorf("an access token reached Arc: %q", h[:40])
+			}
+		}
+	}
+	for _, want := range []string{"/api/v1/query", "/health", "/ready", "/api/v1/metrics/memory"} {
+		for _, tok := range []string{"arc-alice", "arc-bob"} {
+			found := false
+			for p := range paths {
+				found = found || strings.HasPrefix(p, want) && strings.HasSuffix(p, " "+tok)
+			}
+			if !found {
+				t.Errorf("Arc never saw %s with %s: %v", want, tok, paths)
 			}
 		}
 	}

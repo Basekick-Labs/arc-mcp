@@ -174,16 +174,7 @@ func main() {
 	// Create the Arc client (no network yet). In passthrough it sends each
 	// caller's token, verified by callerVerifier, and never one of its own.
 	// In oauth the token is the one the caller's identity maps to.
-	client := arc.NewClient(*arcURL, *arcToken, *timeout)
-	var callerVerifier *callerauth.Verifier
-	if plan.callerTokens {
-		callerVerifier = callerauth.New(client)
-		if plan.oauth {
-			client.EnableMappedTokens(callerVerifier.Forget)
-		} else {
-			client.EnablePassthrough(callerVerifier.Forget)
-		}
-	}
+	client, callerVerifier := newArcClient(plan, *arcURL, *arcToken, *timeout)
 
 	// oauth: the settings checked, the mapping file loaded and watched
 	// (SIGHUP from here on reloads it), the gate built. No network yet.
@@ -217,17 +208,7 @@ func main() {
 			QueryTimeout:   *timeout,
 			RequireTLS:     plan.requireTLS && !*tlsUpstream,
 		}
-		switch {
-		case plan.oauth:
-			// The caller's header is an access token: it is verified by
-			// the gate and never sent to Arc, so Verify stays nil.
-			httpOpts.Gate = om.gate.Wrap
-			httpOpts.WellKnown = om.gate.Metadata()
-		case plan.verifyCallerHeader:
-			httpOpts.Verify = callerVerifier.Verify
-		case httpToken != "":
-			httpOpts.Verify = httpserve.StaticToken(httpToken)
-		}
+		setInboundAuth(&httpOpts, plan, om, callerVerifier, httpToken)
 		if os.Getenv("MCPGODEBUG") != "" {
 			log.Print("WARNING: MCPGODEBUG is set: it can turn off the MCP SDK's DNS-rebinding and cross-origin protection")
 		}
@@ -270,19 +251,7 @@ func main() {
 		}
 	}
 
-	// Create MCP server
-	server := mcp.NewServer(&mcp.Implementation{
-		Name:    "arc-mcp",
-		Version: Version,
-	}, &mcp.ServerOptions{
-		Instructions: serverInstructions(*maxRows, groups),
-	})
-
-	// Register tools
-	tools.RegisterAll(server, client, groups, *maxRows, *maxResponseSize)
-	if plan.headerMiddleware {
-		server.AddReceivingMiddleware(callerauth.Middleware)
-	}
+	server := newMCPServer(plan, client, groups, *maxRows, *maxResponseSize)
 
 	if ln != nil {
 		scheme := "http"
@@ -293,7 +262,7 @@ func main() {
 		switch {
 		case plan.oauth:
 			auth = fmt.Sprintf("oauth: access tokens from %s for %s, %d identities mapped", om.issuer, om.resource, om.store.Len())
-			om.loadKeys()
+			go om.loadKeys()
 			for _, line := range om.warnings(ln.Addr(), *allowAnyHost) {
 				log.Print(line)
 			}
@@ -608,6 +577,54 @@ func checkArcEnforcesAuth(client *arc.Client, healthy bool, mode string) error {
 		log.Print("Passthrough: Arc enforces authentication; each caller's token is verified with Arc")
 	}
 	return nil
+}
+
+// newArcClient is the Arc client for plan. In passthrough it sends each
+// caller's token, verified by the returned verifier, and never one of its
+// own; in oauth, the Arc token the caller's identity maps to.
+func newArcClient(plan authPlan, arcURL, arcToken string, timeout time.Duration) (*arc.Client, *callerauth.Verifier) {
+	client := arc.NewClient(arcURL, arcToken, timeout)
+	if !plan.callerTokens {
+		return client, nil
+	}
+	v := callerauth.New(client)
+	if plan.oauth {
+		client.EnableMappedTokens(v.Forget)
+	} else {
+		client.EnablePassthrough(v.Forget)
+	}
+	return client, v
+}
+
+// setInboundAuth sets how the HTTP endpoint authenticates a request.
+func setInboundAuth(o *httpserve.Options, plan authPlan, om *oauthMode, v *callerauth.Verifier, httpToken string) {
+	switch {
+	case plan.oauth:
+		// The caller's header is an access token: it is verified by the
+		// gate and never sent to Arc, so Verify stays nil.
+		o.Gate = om.gate.Wrap
+		o.WellKnown = om.gate.Metadata()
+	case plan.verifyCallerHeader:
+		o.Verify = v.Verify
+	case httpToken != "":
+		o.Verify = httpserve.StaticToken(httpToken)
+	}
+}
+
+// newMCPServer is the MCP server with the tools registered and, in
+// passthrough, the middleware that carries the caller's header to Arc.
+func newMCPServer(plan authPlan, client *arc.Client, groups tools.Groups, maxRows, maxResponseSize int) *mcp.Server {
+	server := mcp.NewServer(&mcp.Implementation{
+		Name:    "arc-mcp",
+		Version: Version,
+	}, &mcp.ServerOptions{
+		Instructions: serverInstructions(maxRows, groups),
+	})
+	tools.RegisterAll(server, client, groups, maxRows, maxResponseSize)
+	if plan.headerMiddleware {
+		server.AddReceivingMiddleware(callerauth.Middleware)
+	}
+	return server
 }
 
 // authPlan is what an auth mode decides at each place main treats the
