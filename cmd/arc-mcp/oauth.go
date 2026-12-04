@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -58,8 +59,10 @@ func registerOAuthFlags(fs *flag.FlagSet) oauthSettings {
 
 // checkOAuthUnset refuses oauth settings outside the oauth mode, from a
 // flag or the environment, so OAuth is never silently off. A boolean
-// variable set to false sets nothing (a chart may always render it).
-func checkOAuthUnset(fs *flag.FlagSet, mode string) error {
+// variable set to false sets nothing (a chart may always render it). Under
+// --extension the manifest pins static mode, so the only way out is to
+// remove the settings from the environment Claude Desktop starts from.
+func checkOAuthUnset(fs *flag.FlagSet, mode string, extension bool) error {
 	var set []string
 	fs.Visit(func(f *flag.Flag) {
 		if b, ok := f.Value.(interface{ IsBoolFlag() bool }); ok && b.IsBoolFlag() && f.Value.String() == "false" {
@@ -71,7 +74,7 @@ func checkOAuthUnset(fs *flag.FlagSet, mode string) error {
 	})
 	for _, kv := range os.Environ() {
 		k, v, _ := strings.Cut(kv, "=")
-		if !strings.HasPrefix(k, "ARC_MCP_OAUTH_") || v == "" {
+		if !strings.HasPrefix(k, "ARC_MCP_OAUTH_") || v == "" || serviceLink.MatchString(k) {
 			continue
 		}
 		if b, err := strconv.ParseBool(v); err == nil && !b && (k == envOAuthUntyped || k == envOAuthProxy) {
@@ -83,14 +86,40 @@ func checkOAuthUnset(fs *flag.FlagSet, mode string) error {
 		return nil
 	}
 	sort.Strings(set)
+	if extension {
+		return fmt.Errorf("%s is set, but the Claude Desktop extension runs in static mode, where the oauth settings do not apply: "+
+			"remove them from the environment Claude Desktop was started from (a user environment variable or a login script), then quit and reopen Claude Desktop",
+			strings.Join(set, ", "))
+	}
 	return fmt.Errorf("%s is set but --auth-mode is %s: the oauth settings apply only to --auth-mode oauth (set ARC_MCP_AUTH_MODE=oauth, or unset them)", strings.Join(set, ", "), mode)
 }
 
+// checkExtensionMode refuses --extension with any mode but static: the
+// flag is the Claude Desktop extension's, whose manifest runs static mode
+// over stdio. Passthrough and oauth would refuse the ARC_TOKEN the
+// extension check requires, so each refusal would send the user to the
+// other.
+func checkExtensionMode(mode string) error {
+	if mode == "static" {
+		return nil
+	}
+	return fmt.Errorf("--extension is set only by the Claude Desktop extension, which runs in static mode; to run --auth-mode %s, drop --extension", mode)
+}
+
+// serviceLink matches the variables Kubernetes puts in every pod for each
+// Service in its namespace (enableServiceLinks, on by default): a Service
+// named arc-mcp-oauth gives ARC_MCP_OAUTH_SERVICE_HOST, ARC_MCP_OAUTH_PORT
+// and the like. They are no settings of ours, and taking them for one would
+// stop every arc-mcp pod in that namespace from starting, in any mode. No
+// oauth setting has one of these suffixes.
+var serviceLink = regexp.MustCompile(`_(SERVICE_HOST|SERVICE_PORT(_[A-Z0-9_]+)?|PORT(_[0-9]+_(TCP|UDP|SCTP)(_(ADDR|PORT|PROTO))?)?)$`)
+
 // checkOAuthEnv refuses an ARC_MCP_OAUTH_* variable arc-mcp does not know,
 // a misspelling that would otherwise leave a setting at its default.
+// Kubernetes service links are not settings and pass.
 func checkOAuthEnv() error {
 	for _, kv := range os.Environ() {
-		if k, _, _ := strings.Cut(kv, "="); strings.HasPrefix(k, "ARC_MCP_OAUTH_") && !slices.Contains(oauthEnvs, k) {
+		if k, _, _ := strings.Cut(kv, "="); strings.HasPrefix(k, "ARC_MCP_OAUTH_") && !slices.Contains(oauthEnvs, k) && !serviceLink.MatchString(k) {
 			return fmt.Errorf("unknown setting %s; the oauth settings are %s", k, strings.Join(oauthEnvs, ", "))
 		}
 	}

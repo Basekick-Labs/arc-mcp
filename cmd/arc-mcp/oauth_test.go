@@ -96,7 +96,7 @@ func TestOAuthSettingsRefusedInOtherModes(t *testing.T) {
 	clearOAuthEnv(t)
 	fs := flag.NewFlagSet("t", flag.ContinueOnError)
 	registerOAuthFlags(fs)
-	if err := checkOAuthUnset(fs, "static"); err != nil {
+	if err := checkOAuthUnset(fs, "static", false); err != nil {
 		t.Fatalf("nothing set: %v", err)
 	}
 	t.Setenv(envOAuthUntyped, "false")
@@ -104,13 +104,13 @@ func TestOAuthSettingsRefusedInOtherModes(t *testing.T) {
 	if err := fs.Parse([]string{"--oauth-untyped-tokens=false"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := checkOAuthUnset(fs, "static"); err != nil {
+	if err := checkOAuthUnset(fs, "static", false); err != nil {
 		t.Fatalf("booleans set to false: %v", err)
 	}
 	for _, k := range []string{envOAuthIssuer, envOAuthUntyped, envOAuthMapping, "ARC_MCP_OAUTH_TYPO"} {
 		clearOAuthEnv(t)
 		t.Setenv(k, "true")
-		if err := checkOAuthUnset(fs, "static"); err == nil || !strings.Contains(err.Error(), k) {
+		if err := checkOAuthUnset(fs, "static", false); err == nil || !strings.Contains(err.Error(), k) {
 			t.Errorf("%s in static: %v", k, err)
 		}
 	}
@@ -118,8 +118,67 @@ func TestOAuthSettingsRefusedInOtherModes(t *testing.T) {
 	if err := fs.Parse([]string{"--oauth-issuer", "https://idp.example"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := checkOAuthUnset(fs, "passthrough"); err == nil || !strings.Contains(err.Error(), "--oauth-issuer") {
+	if err := checkOAuthUnset(fs, "passthrough", false); err == nil || !strings.Contains(err.Error(), "--oauth-issuer") {
 		t.Errorf("flag in passthrough: %v", err)
+	}
+}
+
+// Kubernetes puts service-link variables in every pod for each Service in
+// its namespace; a Service named arc-mcp-oauth gives these. They must stop
+// no pod from starting, in any mode, while a misspelt setting still does.
+func TestServiceLinksAreNotSettings(t *testing.T) {
+	links := []string{
+		"ARC_MCP_OAUTH_SERVICE_HOST", "ARC_MCP_OAUTH_SERVICE_PORT", "ARC_MCP_OAUTH_SERVICE_PORT_HTTP",
+		"ARC_MCP_OAUTH_PORT", "ARC_MCP_OAUTH_PORT_8080_TCP", "ARC_MCP_OAUTH_PORT_8080_TCP_ADDR",
+		"ARC_MCP_OAUTH_PORT_8080_TCP_PORT", "ARC_MCP_OAUTH_PORT_8080_TCP_PROTO", "ARC_MCP_OAUTH_PORT_53_UDP",
+		"ARC_MCP_OAUTH_PROXY_SERVICE_HOST", "ARC_MCP_OAUTH_ISSUER_PORT_443_SCTP_ADDR",
+	}
+	clearOAuthEnv(t)
+	for _, k := range links {
+		t.Setenv(k, "10.0.0.1")
+	}
+	fs := flag.NewFlagSet("t", flag.ContinueOnError)
+	registerOAuthFlags(fs)
+	if err := checkOAuthUnset(fs, "static", false); err != nil {
+		t.Errorf("service links in static: %v", err)
+	}
+	if err := checkOAuthEnv(); err != nil {
+		t.Errorf("service links in oauth: %v", err)
+	}
+	// Names that only look close stay refused as misspellings.
+	for _, k := range []string{"ARC_MCP_OAUTH_ISUER", "ARC_MCP_OAUTH_SERVICE_HOSTS", "ARC_MCP_OAUTH_PORT_X", "ARC_MCP_OAUTH_PORT_8080_HTTP"} {
+		t.Setenv(k, "x")
+		if err := checkOAuthEnv(); err == nil || !strings.Contains(err.Error(), k) {
+			t.Errorf("%s in oauth: %v", k, err)
+		}
+		if err := checkOAuthUnset(fs, "static", false); err == nil || !strings.Contains(err.Error(), k) {
+			t.Errorf("%s in static: %v", k, err)
+		}
+		unsetEnv(t, k)
+	}
+}
+
+// --extension is the Claude Desktop extension's flag: its manifest pins
+// static mode, so another mode is refused at once (it would refuse the
+// ARC_TOKEN the extension needs), and an oauth setting inherited from the
+// environment Claude Desktop starts from gets a remedy that works there.
+func TestExtensionAndOAuth(t *testing.T) {
+	if err := checkExtensionMode("static"); err != nil {
+		t.Errorf("static: %v", err)
+	}
+	for _, m := range []string{"oauth", "passthrough"} {
+		if err := checkExtensionMode(m); err == nil || !strings.Contains(err.Error(), "drop --extension") {
+			t.Errorf("%s: %v", m, err)
+		}
+	}
+	clearOAuthEnv(t)
+	t.Setenv(envOAuthIssuer, "https://idp.example")
+	fs := flag.NewFlagSet("t", flag.ContinueOnError)
+	registerOAuthFlags(fs)
+	err := checkOAuthUnset(fs, "static", true)
+	if err == nil || !strings.Contains(err.Error(), envOAuthIssuer) || !strings.Contains(err.Error(), "environment Claude Desktop was started from") ||
+		strings.Contains(err.Error(), "ARC_MCP_AUTH_MODE=oauth") {
+		t.Errorf("inherited oauth setting under --extension: %v", err)
 	}
 }
 

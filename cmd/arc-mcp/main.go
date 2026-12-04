@@ -61,11 +61,27 @@ func main() {
 	toolGroups := flag.String("tools", envOrDefault("ARC_MCP_TOOLS", tools.DefaultGroups), "Tool groups to serve, comma-separated: data (the default), ops (Arc health and metrics)")
 	oauthFlags := registerOAuthFlags(flag.CommandLine)
 	version := flag.Bool("version", false, "Print version and exit")
+	extension := flag.Bool("extension", false, "Set only by the Claude Desktop extension's manifest: refuse to start unless the extension's settings arrived in the environment")
 	flag.Parse()
 
 	if *version {
 		fmt.Println(Version)
 		os.Exit(0)
+	}
+	// The first refusal after flag parsing, before badEnv and before any
+	// file or network access: when Claude Desktop does not pass the extension's environment
+	// (modelcontextprotocol/mcpb#297), arc-mcp would otherwise fall back to
+	// http://localhost:8000 and whatever token it inherits.
+	if *extension {
+		err := checkExtensionMode(*authMode)
+		if err == nil {
+			err = checkExtensionEnv(os.LookupEnv)
+		}
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Refusing to start: %v\n", err)
+			os.Exit(2)
+		}
+		log.Print("Claude Desktop extension: settings received")
 	}
 	if badEnv != nil {
 		fmt.Fprintf(os.Stderr, "Refusing to start: %v\n", badEnv)
@@ -86,9 +102,13 @@ func main() {
 		os.Exit(2)
 	}
 	if *transport == "stdio" {
+		// --auth-mode is not in this list: over stdio it still decides
+		// (passthrough is refused just below), and the desktop extension
+		// passes --auth-mode static to override an inherited
+		// ARC_MCP_AUTH_MODE, so "ignored" would be false.
 		flag.Visit(func(f *flag.Flag) {
 			switch f.Name {
-			case "listen", "insecure-listen", "tls-cert", "tls-key", "tls-upstream", "max-concurrent", "allow-any-host", "auth-mode":
+			case "listen", "insecure-listen", "tls-cert", "tls-key", "tls-upstream", "max-concurrent", "allow-any-host":
 				log.Printf("--%s applies to --transport http only; ignored over stdio", f.Name)
 			}
 		})
@@ -106,7 +126,7 @@ func main() {
 		err = checkOAuthMode(*transport, *arcToken, *arcURL, *insecureListen, flag.Args())
 	}
 	if err == nil && !plan.oauth {
-		err = checkOAuthUnset(flag.CommandLine, *authMode)
+		err = checkOAuthUnset(flag.CommandLine, *authMode, *extension)
 	}
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Refusing to start: %v\n", err)
@@ -353,6 +373,65 @@ func validateArcURL(rawURL, token string, insecure bool) error {
 		return fmt.Errorf("refusing to send the arc URL's query string or userinfo over plaintext HTTP to remote host %q — use https:// or pass --insecure", host)
 	}
 	return fmt.Errorf("refusing to send Bearer token over plaintext HTTP to remote host %q — use https:// or pass --insecure", host)
+}
+
+// extensionMarker is set to "1" by the Claude Desktop extension's manifest,
+// next to ARC_URL and ARC_TOKEN, and only there; --extension requires it.
+const extensionMarker = "ARC_MCP_EXTENSION"
+
+// checkExtensionEnv reports whether the environment the Claude Desktop
+// extension's manifest sets (mcpb/manifest.json) reached arc-mcp: the marker,
+// a non-empty ARC_TOKEN, no unsubstituted ${user_config.…} placeholder, and
+// ARC_TOKEN_FILE empty as the manifest pins it. It names variables, never
+// their values.
+func checkExtensionEnv(lookup func(string) (string, bool)) error {
+	arcURL, urlSet := lookup("ARC_URL")
+	token, tokenSet := lookup("ARC_TOKEN")
+	if v, _ := lookup(extensionMarker); v != "1" {
+		// Whether ARC_URL and ARC_TOKEN are there tells the two cases
+		// apart: the whole environment lost (mcpb#297), or only the static
+		// marker. Never their values.
+		return fmt.Errorf("--extension is set but the extension's settings are not in the environment "+
+			"(%s missing; ARC_URL set: %s, ARC_TOKEN set: %s): "+
+			"Claude Desktop did not pass the extension's environment to arc-mcp (modelcontextprotocol/mcpb#297); "+
+			"report it with your Claude Desktop version at https://github.com/basekick-labs/arc-mcp/issues. "+
+			"If you ran the extension's command line by hand, drop --extension. "+
+			"arc-mcp does not fall back to http://localhost:8000 or an inherited token",
+			extensionMarker, yesNo(urlSet), yesNo(tokenSet))
+	}
+	partial := func(what, hint string) error {
+		return fmt.Errorf("--extension is set but Claude Desktop passed only part of the extension's settings: %s; %s", what, hint)
+	}
+	const recheck = "check the Arc URL and token in the extension's settings, then quit and reopen Claude Desktop"
+	// ARC_URL may be absent: a cleared field resolves to "" (mcpb 2.1.2's
+	// resolver), and a host that leaves empty values out of the environment
+	// then gives arc-mcp the ARC_URL of the environment Claude Desktop was
+	// started from, if any, or http://localhost:8000. validateArcURL still
+	// refuses plaintext to a remote host. A lost ARC_URL with the marker
+	// present would leave ARC_TOKEN empty too (both are user_config).
+	if !tokenSet || token == "" {
+		return partial("ARC_TOKEN is empty", recheck)
+	}
+	if strings.Contains(arcURL, "${user_config.") {
+		return partial("ARC_URL holds an unsubstituted ${user_config...} placeholder", recheck)
+	}
+	if strings.Contains(token, "${user_config.") {
+		return partial("ARC_TOKEN holds an unsubstituted ${user_config...} placeholder",
+			recheck+" (a token containing $& also produces this, modelcontextprotocol/mcpb#258)")
+	}
+	if v, _ := lookup("ARC_TOKEN_FILE"); v != "" {
+		return partial("ARC_TOKEN_FILE is set, though the extension pins it empty",
+			"it comes from the environment Claude Desktop was started from (a user environment variable or a login script): "+
+				"remove it there, then quit and reopen Claude Desktop")
+	}
+	return nil
+}
+
+func yesNo(b bool) string {
+	if b {
+		return "yes"
+	}
+	return "no"
 }
 
 func envOrDefault(key, fallback string) string {
