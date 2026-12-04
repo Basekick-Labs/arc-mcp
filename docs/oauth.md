@@ -99,7 +99,8 @@ reason as `auth=<reason>`, for example `auth=unmapped` or
     settings, and are ignored in every mode.
   - Under `--extension` (the Claude Desktop extension, static mode over
     stdio only), an inherited oauth setting is named in a warning and
-    ignored.
+    ignored. A boolean setting that is not `true` or `false` still stops
+    the start.
 - **The effective settings are logged** at startup, on two lines: one
   starting `oauth: issuer …`, and one with the metadata URL.
 

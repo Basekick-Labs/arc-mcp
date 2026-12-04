@@ -348,6 +348,8 @@ jobs:
           grep -qF 'oauth.untypedTokens set but auth.mode is passthrough' <<<"$out"
           if out=$(helm template t helm/arc-mcp --set http.insecureListen=true --set oauth.mappingSecretRef.key=other.json 2>&1); then echo "oauth mapping key outside oauth mode not refused"; exit 1; fi
           grep -qF 'oauth.mappingSecretRef.key set but auth.mode is static' <<<"$out"
+          if out=$(helm template t helm/arc-mcp --set http.insecureListen=true --set-string oauth.proxyFromEnv=yes 2>&1); then echo "non-boolean oauth flag in static mode not refused"; exit 1; fi
+          grep -qF 'oauth.proxyFromEnv is true or false' <<<"$out"
           # Values from a chart without the oauth block (helm upgrade
           # --reuse-values). helm template renders NOTES.txt (a template
           # error or fail there fails it) but prints none of it; lint reports
