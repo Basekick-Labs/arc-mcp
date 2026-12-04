@@ -495,7 +495,7 @@ func envDuration(key string, fallback time.Duration) time.Duration {
 // refused: it would otherwise run the endpoint without authentication.
 func resolveHTTPToken() (string, error) {
 	if path := os.Getenv("ARC_MCP_HTTP_TOKEN_FILE"); path != "" {
-		data, err := os.ReadFile(filepath.Clean(path)) //nolint:gosec // #nosec G304 -- path comes from ARC_MCP_HTTP_TOKEN_FILE, set by the operator
+		data, err := os.ReadFile(filepath.Clean(path)) // #nosec G304 G703 -- path comes from ARC_MCP_HTTP_TOKEN_FILE, set by the operator who starts arc-mcp
 		if err != nil {
 			return "", fmt.Errorf("reading ARC_MCP_HTTP_TOKEN_FILE %q: %w", path, err)
 		}
@@ -551,7 +551,7 @@ func envOrDefaultInt(key string, fallback int) int {
 //  3. flagValue — the --arc-token CLI flag (least preferred; visible in ps aux).
 func resolveToken(flagValue string) (string, error) {
 	if path := os.Getenv("ARC_TOKEN_FILE"); path != "" {
-		data, err := os.ReadFile(path) //nolint:gosec // path comes from ARC_TOKEN_FILE env var, not user input
+		data, err := os.ReadFile(path) // #nosec G304 G703 -- path comes from ARC_TOKEN_FILE, set by the operator who starts arc-mcp
 		if err != nil {
 			return "", fmt.Errorf("reading ARC_TOKEN_FILE %q: %w", path, err)
 		}

@@ -437,7 +437,7 @@ func accessLog(next http.Handler) http.Handler {
 		if info.auth != "" {
 			line += " auth=" + logField(info.auth)
 		}
-		log.Print(line) //nolint:gosec // #nosec G706 -- client values pass through logField
+		log.Print(line) // #nosec G706 -- client values pass through logField; status and duration are numbers, RemoteAddr is the socket's address
 	})
 }
 
