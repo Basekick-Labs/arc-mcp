@@ -123,6 +123,41 @@ func TestOAuthSettingsRefusedInOtherModes(t *testing.T) {
 	}
 }
 
+// Kubernetes puts service-link variables in every pod for each Service in
+// its namespace; a Service named arc-mcp-oauth gives these. They must stop
+// no pod from starting, in any mode, while a misspelt setting still does.
+func TestServiceLinksAreNotSettings(t *testing.T) {
+	links := []string{
+		"ARC_MCP_OAUTH_SERVICE_HOST", "ARC_MCP_OAUTH_SERVICE_PORT", "ARC_MCP_OAUTH_SERVICE_PORT_HTTP",
+		"ARC_MCP_OAUTH_PORT", "ARC_MCP_OAUTH_PORT_8080_TCP", "ARC_MCP_OAUTH_PORT_8080_TCP_ADDR",
+		"ARC_MCP_OAUTH_PORT_8080_TCP_PORT", "ARC_MCP_OAUTH_PORT_8080_TCP_PROTO", "ARC_MCP_OAUTH_PORT_53_UDP",
+		"ARC_MCP_OAUTH_PROXY_SERVICE_HOST", "ARC_MCP_OAUTH_ISSUER_PORT_443_SCTP_ADDR",
+	}
+	clearOAuthEnv(t)
+	for _, k := range links {
+		t.Setenv(k, "10.0.0.1")
+	}
+	fs := flag.NewFlagSet("t", flag.ContinueOnError)
+	registerOAuthFlags(fs)
+	if err := checkOAuthUnset(fs, "static"); err != nil {
+		t.Errorf("service links in static: %v", err)
+	}
+	if err := checkOAuthEnv(); err != nil {
+		t.Errorf("service links in oauth: %v", err)
+	}
+	// Names that only look close stay refused as misspellings.
+	for _, k := range []string{"ARC_MCP_OAUTH_ISUER", "ARC_MCP_OAUTH_SERVICE_HOSTS", "ARC_MCP_OAUTH_PORT_X", "ARC_MCP_OAUTH_PORT_8080_HTTP"} {
+		t.Setenv(k, "x")
+		if err := checkOAuthEnv(); err == nil || !strings.Contains(err.Error(), k) {
+			t.Errorf("%s in oauth: %v", k, err)
+		}
+		if err := checkOAuthUnset(fs, "static"); err == nil || !strings.Contains(err.Error(), k) {
+			t.Errorf("%s in static: %v", k, err)
+		}
+		unsetEnv(t, k)
+	}
+}
+
 func TestSetupOAuth(t *testing.T) {
 	clearOAuthEnv(t)
 	dir := t.TempDir()

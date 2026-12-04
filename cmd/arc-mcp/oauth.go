@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -71,7 +72,7 @@ func checkOAuthUnset(fs *flag.FlagSet, mode string) error {
 	})
 	for _, kv := range os.Environ() {
 		k, v, _ := strings.Cut(kv, "=")
-		if !strings.HasPrefix(k, "ARC_MCP_OAUTH_") || v == "" {
+		if !strings.HasPrefix(k, "ARC_MCP_OAUTH_") || v == "" || serviceLink.MatchString(k) {
 			continue
 		}
 		if b, err := strconv.ParseBool(v); err == nil && !b && (k == envOAuthUntyped || k == envOAuthProxy) {
@@ -86,11 +87,20 @@ func checkOAuthUnset(fs *flag.FlagSet, mode string) error {
 	return fmt.Errorf("%s is set but --auth-mode is %s: the oauth settings apply only to --auth-mode oauth (set ARC_MCP_AUTH_MODE=oauth, or unset them)", strings.Join(set, ", "), mode)
 }
 
+// serviceLink matches the variables Kubernetes puts in every pod for each
+// Service in its namespace (enableServiceLinks, on by default): a Service
+// named arc-mcp-oauth gives ARC_MCP_OAUTH_SERVICE_HOST, ARC_MCP_OAUTH_PORT
+// and the like. They are no settings of ours, and taking them for one would
+// stop every arc-mcp pod in that namespace from starting, in any mode. No
+// oauth setting has one of these suffixes.
+var serviceLink = regexp.MustCompile(`_(SERVICE_HOST|SERVICE_PORT(_[A-Z0-9_]+)?|PORT(_[0-9]+_(TCP|UDP|SCTP)(_(ADDR|PORT|PROTO))?)?)$`)
+
 // checkOAuthEnv refuses an ARC_MCP_OAUTH_* variable arc-mcp does not know,
 // a misspelling that would otherwise leave a setting at its default.
+// Kubernetes service links are not settings and pass.
 func checkOAuthEnv() error {
 	for _, kv := range os.Environ() {
-		if k, _, _ := strings.Cut(kv, "="); strings.HasPrefix(k, "ARC_MCP_OAUTH_") && !slices.Contains(oauthEnvs, k) {
+		if k, _, _ := strings.Cut(kv, "="); strings.HasPrefix(k, "ARC_MCP_OAUTH_") && !slices.Contains(oauthEnvs, k) && !serviceLink.MatchString(k) {
 			return fmt.Errorf("unknown setting %s; the oauth settings are %s", k, strings.Join(oauthEnvs, ", "))
 		}
 	}
