@@ -29,11 +29,13 @@ import (
 //     drop the flags after it.
 //
 // An undefined flag or a malformed one ends the walk, and the start is
-// refused (exit 2, as the flag package would) by badFlag, which never
-// quotes an argument that could be a secret: Arc mints tokens in base64url,
-// so one in 64 starts with "-" and would otherwise be printed as
-// "flag provided but not defined: -<token>". -h and -help still reach the
-// flag package, which prints the usage.
+// refused (exit 2, as the flag package would) by badFlag, which quotes the
+// argument only when it is shaped like a short flag name: Arc mints tokens
+// in base64url, so about one in 64 starts with "-" and would otherwise be
+// printed as "flag provided but not defined: <token>". -h and -help still
+// reach the flag package, which prints the usage. A value given to a
+// defined flag is that flag's input: its own check may quote it ("invalid
+// value", "unknown --transport"), after a stray too.
 
 // stray is an argument that is neither a flag nor a flag's value.
 type stray struct {
@@ -109,10 +111,10 @@ type badFlag struct {
 }
 
 // flagShaped matches what is shown of a bad flag: one or two hyphens and
-// a short lowercase name, the shape of a mistyped flag. A token does not
-// fit it (base64url carries upper case and "_", and Arc's are 44
-// characters), so anything else is described by its length only. A value
-// after "=" is never shown.
+// a short lowercase name (the longest flag arc-mcp defines has 20
+// characters), the shape of a mistyped flag. An Arc token does not fit it,
+// being 44 characters; anything else is described by its length only. A
+// value after "=" is never shown. A short lowercase secret would fit.
 var flagShaped = regexp.MustCompile(`^--?[a-z][a-z0-9-]{0,30}$`)
 
 func (b badFlag) Error() string {
