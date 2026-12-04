@@ -13,9 +13,9 @@
 //                     "Arc token permissions: <SMOKE_EXPECT_PERMISSIONS>" and a
 //                     list_databases result that names SMOKE_EXPECT_DB if set
 //
-// Then two refusals arc-mcp must make under --extension (mcpb#297): the
-// manifest's environment lost entirely, with a token and URL inherited
-// instead, and only partly substituted.
+// Then the refusals arc-mcp must make under --extension (mcpb#297): the
+// manifest's environment lost entirely (twice: with only a token and URL
+// inherited, and with more), and only partly substituted.
 //
 // The token never goes on a command line, and nothing here prints it.
 import { execFileSync, spawn } from "node:child_process";
@@ -24,10 +24,15 @@ import { createServer } from "node:net";
 import { join, resolve as resolvePath, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 
+// Every message goes through fail or say, which blank out the token: a
+// failure may quote a command line or arc-mcp's stderr.
+let secret = "";
+const redact = (msg) => (secret ? String(msg).split(secret).join("<token>") : String(msg));
 const fail = (msg) => {
-  console.error(`smoke: FAIL: ${msg}`);
+  console.error(`smoke: FAIL: ${redact(msg)}`);
   process.exit(1);
 };
+const say = (msg) => console.log(redact(msg));
 if (!process.argv[2] || !process.env.MCPB_PKG) fail("usage: MCPB_PKG=<dir> node smoke.mjs <unpacked-dir>");
 const dir = resolvePath(process.argv[2]);
 const { getMcpConfigForManifest, hasRequiredConfigMissing } = await import(
@@ -38,6 +43,7 @@ const url = process.env.SMOKE_ARC_URL || "http://127.0.0.1:9";
 const token = process.env.SMOKE_ARC_TOKEN_FILE
   ? readFileSync(process.env.SMOKE_ARC_TOKEN_FILE, "utf8").trim()
   : "smoke-dummy-token";
+secret = token;
 const expectArc = process.env.SMOKE_EXPECT_ARC === "1";
 
 const resolve = (userConfig) =>
@@ -67,7 +73,7 @@ const reaches =
     ? cfg.args[0] === "-c" && cfg.args[1].includes('exec "$0" --extension ')
     : (cfg.args || []).includes("--extension");
 if (!reaches) fail("--extension does not reach arc-mcp on this platform");
-console.log(`smoke: ${process.platform}: ${line}`);
+say(`smoke: ${process.platform}: ${line}`);
 
 // A hostile inherited environment: every one of these would change what
 // arc-mcp serves or how; the manifest's args and env must win.
@@ -84,11 +90,12 @@ const env = {
 // (so after the launcher's exec): it must be arc-mcp's, without the token.
 const liveArgv = (pid) => {
   if (process.platform === "linux") return readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0").join(" ");
-  if (process.platform === "darwin") return execFileSync("ps", ["-ww", "-o", "args=", "-p", String(pid)], { encoding: "utf8" });
+  if (process.platform === "darwin")
+    return execFileSync("ps", ["-ww", "-o", "args=", "-p", String(pid)], { encoding: "utf8", timeout: 10000 });
   return execFileSync(
     "powershell",
     ["-NoProfile", "-Command", `(Get-CimInstance Win32_Process -Filter "ProcessId=${pid}").CommandLine`],
-    { encoding: "utf8" },
+    { encoding: "utf8", timeout: 20000 },
   );
 };
 
@@ -136,9 +143,9 @@ const init = await call("initialize", {
 if (init.error) fail(`initialize: ${JSON.stringify(init.error)}`);
 child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) + "\n");
 const argv = liveArgv(child.pid).trim();
-if (!/arc-mcp(\.exe)?"? --extension --transport stdio/.test(argv)) fail(`the running server is not arc-mcp --extension: ${argv}`);
 if (argv.includes(token)) fail("the token is on the running server's command line");
-console.log(`smoke: running: ${argv}`);
+if (!/arc-mcp(\.exe)?"? --extension --transport stdio/.test(argv)) fail(`the running server is not arc-mcp --extension: ${argv}`);
+say(`smoke: running: ${argv}`);
 const list = await call("tools/list", {});
 const got = (list.result?.tools || []).map((t) => t.name).sort();
 const want = manifest.tools.map((t) => t.name).sort();
@@ -156,7 +163,7 @@ child.stdin.end();
 await new Promise((ok) => child.on("close", ok));
 clearTimeout(timer);
 
-console.log(stderr.trimEnd().replace(/^/gm, "smoke: arc-mcp: "));
+say(stderr.trimEnd().replace(/^/gm, "smoke: arc-mcp: "));
 const need = ["Claude Desktop extension: settings received\n", "Tool groups: data\n"];
 if (expectArc) {
   need.push(`Connected to Arc at ${url}\n`);
@@ -199,7 +206,7 @@ const refusal = async (name, childEnv, want) => {
   if (!/^Refusing to start: [^\n]*\n$/.test(err) || !err.includes(want))
     fail(`${name}: stderr is not the one refusal line naming ${JSON.stringify(want)}:\n${err}`);
   if (connections) fail(`${name}: arc-mcp connected to ${trapURL}`);
-  console.log(`smoke: ${name}: ${err.trim()}`);
+  say(`smoke: ${name}: ${err.trim()}`);
 };
 const { ARC_URL: _u, ARC_TOKEN: _t, ARC_TOKEN_FILE: _f, ARC_MCP_EXTENSION: _m, ...inherited } = env;
 await refusal("environment lost", (trapURL) => ({ ...inherited, ARC_TOKEN: token, ARC_URL: trapURL }), "mcpb#297");

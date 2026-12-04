@@ -95,7 +95,9 @@ onargs=$(jq -r '. as $root | [.server.mcp_config | .command, (.args // [])[], (.
 [ -z "$onargs" ] || die "sensitive user_config on the command line: $onargs"
 # --extension must reach arc-mcp itself on every platform, with its marker in
 # env: in the darwin launcher's exec clause (an argument after the -c string
-# would land in $1 and be dropped), and in every override that sets args.
+# would land in $1 and be dropped), and in every override that sets args. An
+# override without args inherits the launcher's (mcpb merges it over the
+# base), which fails closed: arc-mcp.exe refuses -c.
 jq -e '.server.mcp_config as $c | ($c.env.ARC_MCP_EXTENSION == "1")
 	and ($c.args[1] | contains("exec \"$0\" --extension "))
 	and ([$c.platform_overrides // {} | .[] | .args // null | select(. != null) | any(. == "--extension")] | all)' "$m" >/dev/null ||

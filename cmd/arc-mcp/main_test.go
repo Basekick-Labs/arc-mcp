@@ -265,7 +265,12 @@ func TestCheckExtensionEnv(t *testing.T) {
 	}{
 		{"all delivered", func(map[string]string) {}, ""},
 		{"URL cleared to the default", func(e map[string]string) { e["ARC_URL"] = "" }, ""},
-		{"marker missing, inherited token and URL", func(e map[string]string) { delete(e, "ARC_MCP_EXTENSION") }, "mcpb#297"},
+		{"marker missing, inherited token and URL", func(e map[string]string) { delete(e, "ARC_MCP_EXTENSION") }, "ARC_URL set: yes, ARC_TOKEN set: yes): Claude Desktop did not pass"},
+		{"everything missing", func(e map[string]string) {
+			delete(e, "ARC_MCP_EXTENSION")
+			delete(e, "ARC_URL")
+			delete(e, "ARC_TOKEN")
+		}, "ARC_URL set: no, ARC_TOKEN set: no): Claude Desktop did not pass"},
 		{"marker empty", func(e map[string]string) { e["ARC_MCP_EXTENSION"] = "" }, "mcpb#297"},
 		{"marker 0", func(e map[string]string) { e["ARC_MCP_EXTENSION"] = "0" }, "mcpb#297"},
 		{"marker true", func(e map[string]string) { e["ARC_MCP_EXTENSION"] = "true" }, "mcpb#297"},
@@ -274,7 +279,7 @@ func TestCheckExtensionEnv(t *testing.T) {
 		{"token empty", func(e map[string]string) { e["ARC_TOKEN"] = "" }, "ARC_TOKEN is empty"},
 		{"token placeholder", func(e map[string]string) { e["ARC_TOKEN"] = "${user_config.arc_token}" }, "ARC_TOKEN holds"},
 		{"URL placeholder", func(e map[string]string) { e["ARC_URL"] = "${user_config.arc_url}" }, "ARC_URL holds"},
-		{"token file inherited", func(e map[string]string) { e["ARC_TOKEN_FILE"] = "/home/u/.arc-token" }, "ARC_TOKEN_FILE is set"},
+		{"token file inherited", func(e map[string]string) { e["ARC_TOKEN_FILE"] = "/home/u/.arc-token" }, "remove it there"},
 		{"token file missing", func(e map[string]string) { delete(e, "ARC_TOKEN_FILE") }, ""},
 	}
 	for _, tc := range cases {

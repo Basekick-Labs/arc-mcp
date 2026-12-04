@@ -222,9 +222,9 @@ jobs:
     # shaped like the app's (".../Claude Extensions/local.arc-mcp", spaces
     # included), validated, then started through mcpb's own resolver for
     # this platform (mcpb/smoke.mjs) against an unreachable Arc at a
-    # non-default URL, with a hostile inherited environment; then the
-    # refusals --extension makes when the manifest's environment is lost or
-    # partial (mcpb#297), and the running server's own argv. The CLI keeps
+    # non-default URL, with a hostile inherited environment, checking the
+    # running server's own argv; then the refusals --extension makes when the
+    # manifest's environment is lost or partial (mcpb#297). The CLI keeps
     # the 0755 modes; the app extracts with its own reader and may write
     # 0600 (mcpb#294), so the macOS 0600 leg is the one that models it. macOS
     # also checks the universal binary (both slices; Go signs the arm64 one
@@ -232,6 +232,7 @@ jobs:
     # secrets, read-only token.
     name: Extension (${{ matrix.os }})
     needs: release-dry-run
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
