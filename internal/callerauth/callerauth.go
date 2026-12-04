@@ -267,7 +267,11 @@ func (v *Verifier) warnOverScoped(caller arc.Caller) {
 	}
 	v.mu.Unlock()
 	if !seen && !full {
-		log.Printf("WARNING: caller arc-token:%d carries %s; arc-mcp only reads, so a read token is enough", caller.ID, strings.Join(over, ", "))
+		advice := "arc-mcp only reads, so a read token is enough"
+		if v.AdminGroup {
+			advice = "arc-mcp only reads: arc_storage needs admin, every other tool a read token"
+		}
+		log.Printf("WARNING: caller arc-token:%d carries %s; %s", caller.ID, strings.Join(over, ", "), advice)
 	}
 }
 

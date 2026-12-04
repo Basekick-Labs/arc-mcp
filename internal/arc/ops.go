@@ -76,14 +76,17 @@ func (c *Client) opsGet(ctx context.Context, path string, query url.Values) (*ht
 	return resp, nil
 }
 
-// GetJSON reads one of Arc's fixed JSON routes (the /api/v1/metrics family)
-// and returns its 200 answer decoded with exact numbers (see decodeWhole):
+// GetJSON reads one of Arc's fixed JSON routes (the /api/v1/metrics family,
+// and the routes arc_enterprise and arc_storage read) and returns its 200
+// answer decoded with exact numbers (see decodeWhole):
 // map[string]any for an object, []any for an array, json.Number for every
 // number.
 //
 // Every failure is a bare *Error, never wrapped, so callers can classify it:
-// a non-2xx answer as arcErrorFrom does, a body over the 64 MiB cap as
-// KindTooLarge, and a body that is not JSON as KindParse.
+// a non-2xx answer as arcErrorFrom does (plus Arc's own 404 for a route it
+// does not serve, see NotServed, and its 403 text, see AdminRequired and
+// LicenceRefused), a body over the 64 MiB cap as KindTooLarge, and a body
+// that is not JSON as KindParse.
 func (c *Client) GetJSON(ctx context.Context, path string, query url.Values) (any, error) {
 	resp, err := c.opsGet(ctx, path, query)
 	if err != nil {

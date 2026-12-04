@@ -345,7 +345,7 @@ func TestOverScopedWarnedOncePerToken(t *testing.T) {
 			t.Fatalf("id %q err %v", id, err)
 		}
 	}
-	if n := strings.Count(buf.String(), "caller arc-token:9 carries admin"); n != 1 {
+	if n := strings.Count(buf.String(), "caller arc-token:9 carries admin; arc-mcp only reads, so a read token is enough"); n != 1 {
 		t.Errorf("%d warnings, want 1:\n%s", n, buf.String())
 	}
 }
@@ -374,7 +374,7 @@ func TestStorageInPassthrough(t *testing.T) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if strings.Contains(buf.String(), "arc-token:1 carries") || !strings.Contains(buf.String(), "arc-token:3 carries write") {
+	if strings.Contains(buf.String(), "arc-token:1 carries") || !strings.Contains(buf.String(), "arc-token:3 carries write; arc-mcp only reads: arc_storage needs admin, every other tool a read token") {
 		t.Errorf("warnings:\n%s", buf.String())
 	}
 }

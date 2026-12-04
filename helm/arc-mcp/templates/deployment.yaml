@@ -24,7 +24,7 @@ gone; fail with the way forward rather than ignore them.
 {{- end }}
 {{- else }}
 {{- $tools := list }}
-{{- range .Values.arc.tools }}{{ $tools = append $tools (lower (trim (toString .))) }}{{ end }}
+{{- range splitList "," (join "," .Values.arc.tools) }}{{ $tools = append $tools (lower (trim .)) }}{{ end }}
 {{- if has "admin" $tools }}
 {{- if has "data" $tools }}
 {{- fail "arc.tools has admin with data: the admin group needs an admin Arc token, and the data tools would query with it. Run a second release with arc.tools={admin} (or admin,enterprise,ops) and the admin token, or auth.mode=passthrough." }}

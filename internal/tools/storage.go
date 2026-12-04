@@ -70,8 +70,12 @@ const (
 	maxHistoryLimit = 100
 	// maxTextRunes caps every string in Arc's answer (error texts, reasons).
 	maxTextRunes = 500
-	// maxCursorLen bounds cursor, a manifest path.
-	maxCursorLen = 1024
+	// maxCursorLen bounds cursor, a manifest path: Arc's own bound on one
+	// (MaxManifestPathLen), so arc-mcp accepts back every next_cursor Arc or
+	// arc-mcp issues. Arc itself refuses (HTTP 431) a request line plus
+	// headers over its 4 KiB read buffer, so a path above about 3.5 KB still
+	// ends the walk, at Arc.
+	maxCursorLen = 4096
 )
 
 // databaseName is Arc's rule for a database name (isValidDatabaseName).
@@ -187,8 +191,9 @@ func RegisterStorage(server *mcp.Server, client *arc.Client, maxResponseChars in
 }
 
 // storageQuery is the query string for args: limit always on the views
-// that take one, as Arc otherwise answers every item (cluster_files: the
-// whole manifest).
+// whose Arc route reads one, as Arc otherwise answers every item
+// (cluster_files: the whole manifest). compaction_candidates' route reads
+// none: its limit cuts Arc's answer here.
 func storageQuery(a StorageArgs) url.Values {
 	q := url.Values{}
 	limit := a.Limit

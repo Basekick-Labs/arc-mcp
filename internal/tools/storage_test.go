@@ -507,6 +507,34 @@ func TestStorage_ClusterFilesNoProgressRefused(t *testing.T) {
 	}
 }
 
+// A next_cursor at Arc's longest manifest path (MaxManifestPathLen, 4096
+// bytes) is accepted back as cursor, so a walk never ends on a cursor
+// arc-mcp handed out; one byte more is refused before Arc is asked.
+func TestStorage_ClusterFilesLongestPathCursor(t *testing.T) {
+	long := "db/" + strings.Repeat("p", 4096-len("db/"))
+	m := &manifestArc{t: t, gone: map[string]bool{}, paths: []string{long, "zz/last.parquet"}}
+	cs := stSession(t, m, opsOpts{maxChars: 50000})
+	r, text, isErr := callStorage(t, cs, map[string]any{"view": "cluster_files", "limit": 1})
+	if isErr || r.NextCursor != long {
+		t.Fatalf("first page: cursor of %d bytes: %.300s", len(r.NextCursor), text)
+	}
+	r, text, isErr = callStorage(t, cs, map[string]any{"view": "cluster_files", "limit": 1, "cursor": r.NextCursor})
+	if files := listOf(t, r, "files"); isErr || len(files) != 1 || stringField(files[0], "path") != "zz/last.parquet" || !*r.Complete {
+		t.Fatalf("the 4096-byte cursor: %.300s", text)
+	}
+	m.mu.Lock()
+	n := len(m.seen)
+	m.mu.Unlock()
+	if _, text, isErr := callStorage(t, cs, map[string]any{"view": "cluster_files", "cursor": long + "p"}); !isErr {
+		t.Errorf("a 4097-byte cursor: %.300s", text)
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if len(m.seen) != n {
+		t.Errorf("a 4097-byte cursor reached Arc: %v", m.seen[n:])
+	}
+}
+
 // Arguments are checked before Arc is asked.
 func TestStorage_ArgumentsRefusedBeforeArc(t *testing.T) {
 	fake := storageArc(true)

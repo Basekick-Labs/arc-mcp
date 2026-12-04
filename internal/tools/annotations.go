@@ -23,7 +23,7 @@ func readOnly(title string) *mcp.ToolAnnotations {
 }
 
 // RegisterAll registers the tools of every group in groups, in a fixed order:
-// the data tools, the operations tools, then arc_enterprise. main and the tests both use it,
+// the data tools, the operations tools, arc_enterprise, then arc_storage. main and the tests both use it,
 // so a test over its tools covers every tool the server exposes.
 func RegisterAll(server *mcp.Server, client *arc.Client, groups Groups, maxRows, maxResponseChars int) {
 	if groups.Data {
