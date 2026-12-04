@@ -444,7 +444,10 @@ admin token, and arc-mcp asks for a read-only one.
 
 `arc_enterprise` reports the state of Arc's Enterprise features: the licence,
 clustering and the two schedulers. It is off by default: turn it on with
-`--tools=data,enterprise` (or add `enterprise` to any other list). Every route
+`--tools=data,enterprise` (or add `enterprise` to any other list). The list
+takes commas, not spaces: in `--tools data enterprise`, `enterprise` is a
+separate argument, ignored with a startup warning, and only `data` is served
+(in oauth mode it refuses the start). Every route
 it reads accepts any valid Arc token, so a read-only token is enough: arc-mcp's
 own in static mode, each caller's in passthrough, and the token each identity
 maps to in oauth.
