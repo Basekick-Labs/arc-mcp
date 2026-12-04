@@ -100,8 +100,10 @@ func (g *Gate) MetadataPaths() []string { return g.metaPaths }
 // exactly the paths in MetadataPaths (compared on the escaped path, never
 // through a mux pattern built from the resource), and 404 elsewhere. GET
 // and HEAD only, plus the CORS preflight: discovery runs before sign-in,
-// and browser-based clients read it cross-origin. It holds only public
-// fields: the resource, the issuer, the scopes.
+// and a browser-hosted client reads it cross-origin, sending
+// MCP-Protocol-Version (which makes the browser preflight). It holds only
+// public fields: the resource, the issuer, the scopes. /mcp itself has no
+// CORS: the MCP SDK refuses cross-origin requests there.
 func (g *Gate) Metadata() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !slices.Contains(g.metaPaths, r.URL.EscapedPath()) {
@@ -109,7 +111,8 @@ func (g *Gate) Metadata() http.Handler {
 			return
 		}
 		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.Header().Set("Access-Control-Allow-Methods", "GET, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Headers", "MCP-Protocol-Version")
 		switch r.Method {
 		case http.MethodOptions:
 			w.WriteHeader(http.StatusNoContent)

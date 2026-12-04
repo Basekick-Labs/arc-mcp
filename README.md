@@ -45,8 +45,9 @@ ARC_URL=http://localhost:8000 ARC_TOKEN_FILE=/path/to/token \
 | `ARC_MCP_MAX_CONCURRENT` | HTTP: requests served at once (`0` for no limit) | `8` |
 | `ARC_MCP_TLS_CERT_FILE`, `ARC_MCP_TLS_KEY_FILE` | HTTP: serve HTTPS with this certificate and key | (none) |
 | `ARC_MCP_ALLOW_ANY_HOST` | HTTP: accept any `Host` header on a loopback listener (see below) | `false` |
-| `ARC_MCP_AUTH_MODE` | HTTP: `static` or `passthrough` (see [Authentication modes](#authentication-modes)) | `static` |
-| `ARC_MCP_TLS_UPSTREAM` | HTTP: `true` when TLS terminates in front of arc-mcp (lets passthrough listen without `--tls-cert`) | `false` |
+| `ARC_MCP_AUTH_MODE` | HTTP: `static`, `passthrough` or `oauth` (see [Authentication modes](#authentication-modes)) | `static` |
+| `ARC_MCP_TLS_UPSTREAM` | HTTP: `true` when TLS terminates in front of arc-mcp (lets passthrough and oauth listen without `--tls-cert`) | `false` |
+| `ARC_MCP_OAUTH_*` | oauth mode: issuer, resource, audience, key set URL, scopes, mapping file and two switches (see [the OAuth guide](docs/oauth.md#settings)) | (none) |
 
 Boolean variables take `true`/`false` (or `1`/`0`); any other value is refused at startup.
 
@@ -66,7 +67,8 @@ Boolean variables take `true`/`false` (or `1`/`0`); any other value is refused a
 | `--max-concurrent` | HTTP: requests served at once | `8` |
 | `--tls-cert`, `--tls-key` | HTTP: serve HTTPS | (none) |
 | `--allow-any-host` | HTTP: turn off DNS-rebinding protection on a loopback listener | `false` |
-| `--auth-mode` | HTTP: `static` or `passthrough` | `static` |
+| `--auth-mode` | HTTP: `static`, `passthrough` or `oauth` | `static` |
+| `--oauth-*` | oauth mode settings (see [the OAuth guide](docs/oauth.md#settings)) | |
 | `--tls-upstream` | HTTP: TLS terminates in front of arc-mcp | `false` |
 
 Every flag also has the environment variable in the table above. The inbound HTTP token has no flag, so it never shows in the process list.
@@ -137,12 +139,12 @@ Clients configured with JSON that support remote servers take the URL and the he
 
 ### Authentication modes
 
-| | `static` (default) | `passthrough` |
-|---|---|---|
-| Arc token used | arc-mcp's own (`ARC_TOKEN_FILE`) | each caller's own |
-| Clients send | the shared `ARC_MCP_HTTP_TOKEN` | their Arc token |
-| Arc's permissions and limits | the same for every client | per caller |
-| Use it when | one team, one read token, a private network | several users or tenants who each have Arc tokens |
+| | `static` (default) | `passthrough` | `oauth` |
+|---|---|---|---|
+| Arc token used | arc-mcp's own (`ARC_TOKEN_FILE`) | each caller's own | the one the mapping file gives the signed-in user |
+| Clients send | the shared `ARC_MCP_HTTP_TOKEN` | their Arc token | an access token from your OAuth authorization server |
+| Arc's permissions and limits | the same for every client | per caller | per mapped user |
+| Use it when | one team, one read token, a private network | several users or tenants who each have Arc tokens | users sign in with your identity provider (Keycloak and others) and never handle Arc tokens |
 
 With `--auth-mode passthrough` (`ARC_MCP_AUTH_MODE=passthrough`), each client sends its own Arc token as `Authorization: Bearer <token>`. arc-mcp checks it with Arc's `/api/v1/auth/verify` and sends it on every request it makes to Arc for that client; it never queries Arc with a token of its own. Arc then applies each caller's permissions, database scopes and row caps.
 
@@ -159,6 +161,24 @@ claude mcp add --transport http arc https://arc-mcp.example.com/mcp --header 'Au
 - **TLS is required** on a non-loopback address: the bearer token is a caller's Arc credential. Use `--tls-cert`/`--tls-key`, or `--tls-upstream` (`ARC_MCP_TLS_UPSTREAM`) when a proxy or ingress terminates TLS in front of arc-mcp. The Arc URL follows the same rule as a static token: `https://`, a loopback address, or `--insecure`.
 - **Helm:** `--set auth.mode=passthrough`, with no `arc.token`, `arc.tokenSecretRef` or `http.tokenSecretRef`; with `http.tlsSecretName` or `http.tlsUpstream=true`; and an `https://` `arc.url` or `arc.insecure=true` (the default `arc.url` is plain HTTP inside the cluster).
 
+#### OAuth (`--auth-mode oauth`)
+
+Users sign in at your OAuth authorization server, and their MCP client sends arc-mcp the JWT access token it received. arc-mcp verifies the token (signature, issuer, audience, expiry, the RFC 9068 access-token type, and the required scopes). It then queries Arc with the Arc token that a mapping file assigns to the token's subject. A client without a token gets 401 with the protected-resource metadata URL, from which MCP clients find the authorization server.
+
+```bash
+ARC_URL=https://arc.example.com arc-mcp --transport http --listen 0.0.0.0:8080 --tls-upstream \
+  --auth-mode oauth --oauth-issuer https://keycloak.example.com/realms/arc \
+  --oauth-resource https://mcp.example.com/mcp --oauth-scopes arc-mcp \
+  --oauth-mapping-file /etc/arc-mcp/oauth/mapping.json
+```
+
+- Only providers that issue JWT access tokens are supported (no token introspection). Each identity maps to one Arc token.
+- The same refusals as passthrough apply (stdio, an Arc token of arc-mcp's own, the shared HTTP token, `--insecure-listen`, Arc with authentication off), and the same TLS rule.
+- Browser-based clients are not supported.
+- **Helm:** `--set auth.mode=oauth` with `oauth.issuer`, `oauth.resource` and `oauth.mappingSecretRef.name` (a Secret holding the mapping file), and TLS as for passthrough.
+
+The [OAuth guide](docs/oauth.md) covers the settings, the mapping file, revocation, deployment behind a proxy, Kubernetes, and a Keycloak walk-through.
+
 **Upgrading from the `arc-mcp-gateway` image.** Earlier releases exposed HTTP through a separate image that wrapped arc-mcp with supergateway, serving the older HTTP+SSE transport at `/sse`. That image is no longer published. Run the `arc-mcp` image with `--transport http` instead, and point clients at `/mcp`. With Docker Compose, set `ARC_MCP_VERSION` in your `.env` to a release that has the HTTP transport (an `.env` copied from an older example pins one that does not) and add `ARC_MCP_HTTP_TOKEN`.
 
 With the Helm chart, the `gateway.*` values are gone and the chart refuses to render while they are set (with `helm upgrade --reuse-values`, use `--reset-then-reuse-values`). The new values:
@@ -174,6 +194,8 @@ With the Helm chart, the `gateway.*` values are gone and the chart refuses to re
 | `extraArgs`, `extraEnv` | More flags and environment variables for arc-mcp | `[]` |
 
 One of `http.tokenSecretRef.name` and `http.insecureListen` is required. Probes use `/healthz`.
+
+The chart sets `enableServiceLinks: false` in every mode, including on existing installs at upgrade: Kubernetes then stops putting the namespace's `<SERVICE>_SERVICE_HOST`/`_PORT` variables into the arc-mcp pod. arc-mcp does not read them. If an `extraEnv` value (as `$(NAME)`) or a sidecar injected into the pod relies on them, set `enableServiceLinks=true`.
 
 ## Docker Compose (quick-start)
 
@@ -284,7 +306,7 @@ Open the MCP config file from Cascade's MCP settings ("Open MCP config file"; `~
 
 A client on another machine connects to an arc-mcp running with `--transport http`, with the endpoint URL and an `Authorization` header: see [Remote access over HTTP](#remote-access-over-http) for the server and for Claude Code's and Cursor's remote configs.
 
-ChatGPT authenticates custom MCP servers (added under Plugins) with OAuth or not at all, never with a static bearer token, so it cannot use arc-mcp's HTTP endpoint; OAuth is tracked in [#2](https://github.com/basekick-labs/arc-mcp/issues/2). Do not expose arc-mcp without authentication to make it work: anyone who finds the URL could query Arc. OpenAI's Secure MCP Tunnel can instead run a stdio server inside your network; we have not tested it with arc-mcp.
+ChatGPT authenticates custom MCP servers (added under Plugins) with OAuth or not at all, never with a static bearer token, so in static and passthrough mode it cannot use arc-mcp's HTTP endpoint. arc-mcp's [oauth mode](docs/oauth.md) has not been tested with ChatGPT. Do not expose arc-mcp without authentication to make it work: anyone who finds the URL could query Arc. OpenAI's Secure MCP Tunnel can instead run a stdio server inside your network; we have not tested it with arc-mcp.
 
 ### Any MCP-compatible client
 
