@@ -83,7 +83,6 @@ reason as `auth=<reason>`, for example `auth=unmapped` or
   - with `--insecure-listen`;
   - with an Arc URL that carries a query string or userinfo;
   - with an `ARC_MCP_OAUTH_*` variable it does not know (a misspelling);
-  - with a leftover command-line argument;
   - when Arc's authentication is off. If Arc is unreachable at startup,
     arc-mcp only warns, and answers 503 until Arc is back.
 - **TLS and the Arc URL.**
