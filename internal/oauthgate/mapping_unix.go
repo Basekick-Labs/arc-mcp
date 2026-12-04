@@ -12,7 +12,7 @@ import (
 // openFile opens path without blocking on a FIFO or a device (the regular
 // file check then refuses it) and without leaking it into a child.
 func openFile(path string) (*os.File, error) {
-	return os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0) //nolint:gosec // #nosec G304 -- the operator's --oauth-mapping-file
+	return os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0) // #nosec G304 -- the operator's --oauth-mapping-file
 }
 
 // checkFile refuses a mapping file others could read or change: any
