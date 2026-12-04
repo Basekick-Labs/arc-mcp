@@ -582,3 +582,73 @@ func TestBadFlagError(t *testing.T) {
 		}
 	}
 }
+
+// A tool-group list split by a space is a stray: the groups are what
+// --tools names up to the space, and the flags after the stray still
+// apply. When nothing before the space names a group (--tools= x), the
+// list is blank and falls back to the default, data, as --tools= alone
+// does. The groups line is compared whole, so a stray that was folded
+// into the list would fail. In oauth any stray is refused.
+func TestToolGroupsWithAStray(t *testing.T) {
+	const started = "arc-mcp server starting (max-rows=7, timeout=9s)"
+	rest := []string{"--max-rows", "7", "--timeout", "9s"}
+	cases := []struct {
+		name    string
+		args    []string
+		warning string // "" for none; otherwise exactly one such warning
+		groups  string
+		blank   bool // the "names no tool group" line
+	}{
+		{"split list", append([]string{"--tools", "data", "enterprise"}, rest...),
+			"WARNING: ignoring argument 3 (not shown; after --tools and its value): arc-mcp takes flags only; the other flags apply",
+			"Tool groups: data", false},
+		{"comma list", append([]string{"--tools", "data,enterprise"}, rest...),
+			"", "Tool groups: data,enterprise", false},
+		{"stray before --tools", append([]string{"x", "--tools", "enterprise"}, rest...),
+			"WARNING: ignoring argument 1 (not shown): ", "Tool groups: enterprise", false},
+		{"last --tools wins past a stray", append([]string{"--tools", "data,enterprise", "x", "--tools", "data"}, rest...),
+			"WARNING: ignoring argument 3 (not shown; after --tools and its value): ", "Tool groups: data", false},
+		{"empty --tools, then a group", append([]string{"--tools=", "enterprise"}, rest...),
+			"WARNING: ignoring argument 2 (not shown; after --tools and its value): ", "Tool groups: data", true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			code, _, stderr := runArcMCP(t, c.args...)
+			lines := stderrLines(stderr)
+			groups := -1
+			for i, l := range lines {
+				if strings.HasPrefix(l, "Tool groups: ") {
+					if l != c.groups {
+						t.Fatalf("%q, want %q\nstderr:\n%s", l, c.groups, stderr)
+					}
+					groups = i
+				}
+			}
+			applied := indexOf(lines, started)
+			if code != 0 || groups < 0 || applied < 0 {
+				t.Fatalf("exit %d, want 0, %q and a line starting %q\nstderr:\n%s", code, c.groups, started, stderr)
+			}
+			if b := indexOf(lines, "--tools/ARC_MCP_TOOLS names no tool group; using the default, data") >= 0; b != c.blank {
+				t.Fatalf("blank-list line %v, want %v\nstderr:\n%s", b, c.blank, stderr)
+			}
+			warned, n := indexOf(lines, "WARNING: ignoring"), strings.Count(stderr, "WARNING: ignoring")
+			switch {
+			case c.warning == "" && warned >= 0:
+				t.Fatalf("unexpected warning %q\nstderr:\n%s", lines[warned], stderr)
+			case c.warning != "" && n != 1:
+				t.Fatalf("%d stray warnings, want 1\nstderr:\n%s", n, stderr)
+			case c.warning != "" && (warned < 0 || !strings.HasPrefix(lines[warned], c.warning) || warned > groups):
+				t.Fatalf("want a line starting %q before %q\nstderr:\n%s", c.warning, c.groups, stderr)
+			}
+		})
+	}
+	// oauth takes flags only: a split list is refused before the oauth
+	// settings are checked (none are given here).
+	args := []string{"--transport", "http", "--listen", "127.0.0.1:0", "--auth-mode", "oauth", "--tools", "data", "enterprise"}
+	code, _, stderr := runArcMCP(t, args...)
+	first, _, _ := strings.Cut(stderr, "\n")
+	want := "Refusing to start: argument 9 (not shown; after --tools and its value) is not a flag, and --auth-mode oauth takes flags only"
+	if code != 2 || !strings.HasPrefix(first, want) {
+		t.Fatalf("exit %d, first stderr line %q; want exit 2 and a line starting %q\nstderr:\n%s", code, first, want, stderr)
+	}
+}
