@@ -84,7 +84,8 @@ reason as `auth=<reason>`, for example `auth=unmapped` or
   - with an Arc URL that carries a query string or userinfo;
   - with an `ARC_MCP_OAUTH_*` variable it does not know (a misspelling);
   - with a command-line argument that is not a flag or a flag's value
-    (other modes only warn): an unquoted `--oauth-scopes mcp:read mcp:write`
+    (other modes warn, except in the cases the README's CLI flags section
+    lists): an unquoted `--oauth-scopes mcp:read mcp:write`
     would leave `mcp:write` over and require fewer scopes than meant. Quote
     a value that holds a space; a boolean takes its value with `=` or as the
     next argument (`--oauth-untyped-tokens false`);

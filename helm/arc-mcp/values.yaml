@@ -128,7 +128,8 @@ enableServiceLinks: false
 # the next item ("--allow-any-host", "true"). Any other item that is not a
 # flag or a flag's value (an empty one, say) is ignored with a warning, and
 # the flags after it still apply. arc-mcp refuses to start instead when
-# that item follows a boolean flag and is not true or false, and on any
+# that item follows a boolean flag and is not true or false, when it names
+# a flag written with a Unicode dash or a slash ("—tls-cert"), and on any
 # such item with auth.mode=oauth.
 extraArgs: []
 extraEnv: []
