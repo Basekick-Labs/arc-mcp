@@ -96,7 +96,7 @@ Boolean variables take `true`/`false` (or `1`/`0`); any other value is refused a
 | `--auth-mode` | HTTP: `static` or `passthrough` | `static` |
 | `--tls-upstream` | HTTP: TLS terminates in front of arc-mcp | `false` |
 | `--insecure` | Allow a token over plaintext HTTP to a non-loopback Arc (it travels in cleartext) | `false` |
-| `--extension` | Set by the Claude Desktop extension's manifest, not for manual use: arc-mcp refuses to start unless the extension's settings arrived in its environment (`ARC_MCP_EXTENSION=1`, a non-empty `ARC_TOKEN`, an empty `ARC_TOKEN_FILE`) | `false` |
+| `--extension` | Set by the Claude Desktop extension's manifest, not for manual use: arc-mcp refuses to start unless the extension's settings arrived in its environment (`ARC_MCP_EXTENSION=1`, a non-empty `ARC_TOKEN`, no unsubstituted `${user_config…}` placeholder, an empty `ARC_TOKEN_FILE`) | `false` |
 | `--version` | Print the version and exit | |
 
 Every flag except `--extension` and `--version` also has the environment variable in the table above. The inbound HTTP token has no flag, so it never shows in the process list.
@@ -248,7 +248,7 @@ Use absolute paths in the configs below (`/Users/you/...`, not `~`): clients sta
 
 - Claude Desktop asks for your **Arc URL** (default `http://localhost:8000`) and an **Arc token**. Use a read-only token (see [Token hygiene](#token-hygiene)). The token field is marked sensitive, and arc-mcp receives the URL and the token in its environment, never on its command line.
 - Plain `http://` works only for exactly `localhost` or a loopback IP (`127.0.0.1`, `[::1]`). Any other Arc, including this machine under another name, needs `https://`: over plain HTTP arc-mcp refuses to send the token and the server fails to start. Over `https://` the certificate must be one your operating system trusts; if it is not, the server starts but every tool call fails with a certificate error. For an Arc that only speaks HTTP, an SSH tunnel (`ssh -L 8000:localhost:8000 arc-host`, then `http://localhost:8000`) keeps the token off the network. The extension has no switch for plaintext HTTP; the manual configuration below with `ARC_MCP_INSECURE=true` has one, and the token then travels in cleartext.
-- If Claude Desktop does not pass these settings to arc-mcp, or `ARC_TOKEN_FILE` is set in the environment Claude Desktop starts from, arc-mcp refuses to start and says why in its log, rather than fall back to `http://localhost:8000` or another token.
+- If Claude Desktop does not pass the extension's settings to arc-mcp (the token among them), or passes the `ARC_TOKEN_FILE` of the environment it was started from instead of the empty value the extension sets, arc-mcp refuses to start and says why on its standard error, rather than run with an inherited token.
 - The extension serves the data tools only. For the other tool groups or options, use the manual configuration.
 - If a change to the URL or the token in the extension's settings does not take effect, quit and reopen Claude Desktop.
 - If you configured arc-mcp by hand before, remove that `arc` entry from `claude_desktop_config.json`, or Claude Desktop runs two Arc servers.
