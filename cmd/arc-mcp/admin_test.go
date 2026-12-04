@@ -124,9 +124,13 @@ func TestAdminStartupInOtherModes(t *testing.T) {
 }
 
 // A tool-group list split by a space is a stray (main's args.go): the
-// groups are what --tools names up to the space, so a stray can only leave
-// admin out, never add it or data beside it, and the admin checks then see
-// those groups. The groups line is compared whole. In oauth any stray is
+// groups are what --tools names up to the space, so a stray never adds
+// admin, and the admin checks see the groups actually served. One
+// exception: when nothing before the space names a group (--tools "" admin),
+// the list is blank and falls back to the default, data, as --tools= alone
+// does; admin is then not served, so no admin check applies, and a static
+// token that carries admin gets the usual over-scope warning once Arc has
+// verified it. The groups line is compared whole. In oauth any stray is
 // refused before the groups are read.
 func TestAdminGroupWithAStray(t *testing.T) {
 	listen := func(more ...string) []string {
@@ -138,29 +142,36 @@ func TestAdminGroupWithAStray(t *testing.T) {
 		name     string
 		args     []string
 		code     int
-		warning  string // "" for none
+		warning  string // "" for none; otherwise exactly one such warning
 		groups   string // the whole line; "" when none is logged
 		last     string // a line starting with this
 		together bool   // the admin-with-data warning
+		blank    bool   // the "names no tool group" line
 	}{
 		{"stdio, split list", []string{"--tools", "admin", "enterprise", "--max-rows", "7", "--timeout", "9s"}, 0,
 			"WARNING: ignoring argument 3 (not shown; after --tools and its value): ", "Tool groups: admin",
-			"arc-mcp server starting (max-rows=7, timeout=9s)", false},
+			"arc-mcp server starting (max-rows=7, timeout=9s)", false, false},
+		{"stdio, data after admin", []string{"--tools", "admin", "data", "--max-rows", "7", "--timeout", "9s"}, 0,
+			"WARNING: ignoring argument 3 (not shown; after --tools and its value): ", "Tool groups: admin",
+			"arc-mcp server starting (max-rows=7, timeout=9s)", false, false},
+		{"stdio, empty --tools, then admin", []string{"--tools", "", "admin", "--max-rows", "7", "--timeout", "9s"}, 0,
+			"WARNING: ignoring argument 3 (not shown; after --tools and its value): ", "Tool groups: data",
+			"arc-mcp server starting (max-rows=7, timeout=9s)", false, true},
 		{"http static, split list", listen("--tools", "admin", "enterprise"), 2,
 			"WARNING: ignoring argument 7 (not shown; after --tools and its value): ", "Tool groups: admin",
-			"Refusing to start: --tools admin needs an admin Arc token: over HTTP every client of the endpoint would act with it", false},
+			"Refusing to start: --tools admin needs an admin Arc token: over HTTP every client of the endpoint would act with it", false, false},
 		{"stdio, last --tools wins past a stray", []string{"--tools", "admin", "x", "--tools", "data,admin"}, 2,
 			"WARNING: ignoring argument 3 (not shown; after --tools and its value): ", "Tool groups: data,admin",
-			"Refusing to start: --tools admin needs an admin Arc token: the data tools would query with it", false},
+			"Refusing to start: --tools admin needs an admin Arc token: the data tools would query with it", false, false},
 		{"passthrough, split list", listen(append([]string{"--auth-mode", "passthrough", "--tools", "data", "admin"}, tls...)...), 2,
 			"WARNING: ignoring argument 9 (not shown; after --tools and its value): ", "Tool groups: data",
-			"Refusing to start: loading the TLS certificate: open /nonexistent/c", false},
+			"Refusing to start: loading the TLS certificate: open /nonexistent/c", false, false},
 		{"passthrough, comma list", listen(append([]string{"--auth-mode", "passthrough", "--tools", "data,admin"}, tls...)...), 2,
 			"", "Tool groups: data,admin",
-			"Refusing to start: loading the TLS certificate: open /nonexistent/c", true},
+			"Refusing to start: loading the TLS certificate: open /nonexistent/c", true, false},
 		{"oauth, split list", listen("--auth-mode", "oauth", "--tools", "data", "admin"), 2,
 			"", "",
-			"Refusing to start: argument 9 (not shown; after --tools and its value) is not a flag, and --auth-mode oauth takes flags only", false},
+			"Refusing to start: argument 9 (not shown; after --tools and its value) is not a flag, and --auth-mode oauth takes flags only", false, false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			code, _, stderr := runArcMCP(t, tt.args...)
@@ -180,10 +191,15 @@ func TestAdminGroupWithAStray(t *testing.T) {
 			if got := indexOf(lines, together) >= 0; got != tt.together {
 				t.Fatalf("admin-with-data warning %v, want %v\nstderr:\n%s", got, tt.together, stderr)
 			}
-			warned := indexOf(lines, "WARNING: ignoring")
+			if b := indexOf(lines, "--tools/ARC_MCP_TOOLS names no tool group; using the default, data") >= 0; b != tt.blank {
+				t.Fatalf("blank-list line %v, want %v\nstderr:\n%s", b, tt.blank, stderr)
+			}
+			warned, n := indexOf(lines, "WARNING: ignoring"), strings.Count(stderr, "WARNING: ignoring")
 			switch {
 			case tt.warning == "" && warned >= 0:
 				t.Fatalf("unexpected warning %q\nstderr:\n%s", lines[warned], stderr)
+			case tt.warning != "" && n != 1:
+				t.Fatalf("%d stray warnings, want 1\nstderr:\n%s", n, stderr)
 			case tt.warning != "" && (warned < 0 || !strings.HasPrefix(lines[warned], tt.warning) || warned > groups):
 				t.Fatalf("want a line starting %q before %q\nstderr:\n%s", tt.warning, tt.groups, stderr)
 			}
