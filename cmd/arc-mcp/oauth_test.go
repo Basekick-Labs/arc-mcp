@@ -1,9 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"flag"
+	"log"
 	"net"
 	"os"
 	"path/filepath"
@@ -161,10 +163,12 @@ func TestServiceLinksAreNotSettings(t *testing.T) {
 // --extension is the Claude Desktop extension's flag: its manifest pins
 // static mode, so another mode is refused at once (it would refuse the
 // ARC_TOKEN the extension needs), and an oauth setting inherited from the
-// environment Claude Desktop starts from gets a remedy that works there.
+// environment Claude Desktop starts from is ignored with a warning.
 func TestExtensionAndOAuth(t *testing.T) {
-	if err := checkExtensionMode("static"); err != nil {
-		t.Errorf("static: %v", err)
+	for _, m := range []string{"static", "Static", "bogus"} {
+		if err := checkExtensionMode(m); err != nil {
+			t.Errorf("%s: %v (an unknown mode is left to the mode check)", m, err)
+		}
 	}
 	for _, m := range []string{"oauth", "passthrough"} {
 		if err := checkExtensionMode(m); err == nil || !strings.Contains(err.Error(), "drop --extension") {
@@ -175,10 +179,14 @@ func TestExtensionAndOAuth(t *testing.T) {
 	t.Setenv(envOAuthIssuer, "https://idp.example")
 	fs := flag.NewFlagSet("t", flag.ContinueOnError)
 	registerOAuthFlags(fs)
-	err := checkOAuthUnset(fs, "static", true)
-	if err == nil || !strings.Contains(err.Error(), envOAuthIssuer) || !strings.Contains(err.Error(), "environment Claude Desktop was started from") ||
-		strings.Contains(err.Error(), "ARC_MCP_AUTH_MODE=oauth") {
-		t.Errorf("inherited oauth setting under --extension: %v", err)
+	var logs bytes.Buffer
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	if err := checkOAuthUnset(fs, "static", true); err != nil || !strings.Contains(logs.String(), "WARNING: "+envOAuthIssuer+" is set") {
+		t.Errorf("inherited oauth setting under --extension: %v, log %q", err, logs.String())
+	}
+	if err := checkOAuthUnset(fs, "static", false); err == nil {
+		t.Error("the same setting without --extension must still be refused")
 	}
 }
 

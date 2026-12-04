@@ -60,8 +60,10 @@ func registerOAuthFlags(fs *flag.FlagSet) oauthSettings {
 // checkOAuthUnset refuses oauth settings outside the oauth mode, from a
 // flag or the environment, so OAuth is never silently off. A boolean
 // variable set to false sets nothing (a chart may always render it). Under
-// --extension the manifest pins static mode, so the only way out is to
-// remove the settings from the environment Claude Desktop starts from.
+// --extension the manifest pins static mode over stdio, where no OAuth can
+// apply, so nothing is silently off: settings inherited from the
+// environment Claude Desktop starts from (an oauth arc-mcp run elsewhere on
+// the machine) are named in a warning and ignored, as before oauth existed.
 func checkOAuthUnset(fs *flag.FlagSet, mode string, extension bool) error {
 	var set []string
 	fs.Visit(func(f *flag.Flag) {
@@ -87,9 +89,8 @@ func checkOAuthUnset(fs *flag.FlagSet, mode string, extension bool) error {
 	}
 	sort.Strings(set)
 	if extension {
-		return fmt.Errorf("%s is set, but the Claude Desktop extension runs in static mode, where the oauth settings do not apply: "+
-			"remove them from the environment Claude Desktop was started from (a user environment variable or a login script), then quit and reopen Claude Desktop",
-			strings.Join(set, ", "))
+		log.Printf("WARNING: %s is set; the Claude Desktop extension runs in static mode, so the oauth settings are ignored", strings.Join(set, ", "))
+		return nil
 	}
 	return fmt.Errorf("%s is set but --auth-mode is %s: the oauth settings apply only to --auth-mode oauth (set ARC_MCP_AUTH_MODE=oauth, or unset them)", strings.Join(set, ", "), mode)
 }
@@ -100,8 +101,8 @@ func checkOAuthUnset(fs *flag.FlagSet, mode string, extension bool) error {
 // extension check requires, so each refusal would send the user to the
 // other.
 func checkExtensionMode(mode string) error {
-	if mode == "static" {
-		return nil
+	if _, known := planFor(mode); mode == "static" || !known {
+		return nil // an unknown mode is refused with the other mode checks
 	}
 	return fmt.Errorf("--extension is set only by the Claude Desktop extension, which runs in static mode; to run --auth-mode %s, drop --extension", mode)
 }
