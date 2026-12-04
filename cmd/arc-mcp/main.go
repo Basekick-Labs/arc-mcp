@@ -68,8 +68,9 @@ func main() {
 		fmt.Println(Version)
 		os.Exit(0)
 	}
-	// The first refusal after flag parsing, before badEnv and before any
-	// file or network access: when Claude Desktop does not pass the extension's environment
+	// The first refusals after flag parsing, before badEnv and before any
+	// file or network access: --extension with a mode its manifest never
+	// passes, then the extension's environment. When Claude Desktop does not pass the extension's environment
 	// (modelcontextprotocol/mcpb#297), arc-mcp would otherwise fall back to
 	// http://localhost:8000 and whatever token it inherits.
 	if *extension {
