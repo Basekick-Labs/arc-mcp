@@ -236,3 +236,65 @@ func checkLoopbackHostsNotProxied(t *testing.T) {
 		}
 	}
 }
+
+// TestCheckExtensionEnv pins what --extension refuses: a lost marker (the
+// whole environment missing, mcpb#297), and every sign of a partial one,
+// whatever token or URL the process inherited otherwise.
+func TestCheckExtensionEnv(t *testing.T) {
+	good := map[string]string{
+		"ARC_MCP_EXTENSION": "1",
+		"ARC_URL":           "https://arc.example.com",
+		"ARC_TOKEN":         "secret-token-value",
+		"ARC_TOKEN_FILE":    "",
+	}
+	with := func(edit func(map[string]string)) func(string) (string, bool) {
+		env := map[string]string{}
+		for k, v := range good {
+			env[k] = v
+		}
+		edit(env)
+		return func(k string) (string, bool) {
+			v, ok := env[k]
+			return v, ok
+		}
+	}
+	cases := []struct {
+		name string
+		edit func(map[string]string)
+		want string // substring of the error; "" means accepted
+	}{
+		{"all delivered", func(map[string]string) {}, ""},
+		{"URL cleared to the default", func(e map[string]string) { e["ARC_URL"] = "" }, ""},
+		{"marker missing, inherited token and URL", func(e map[string]string) { delete(e, "ARC_MCP_EXTENSION") }, "ARC_URL set: yes, ARC_TOKEN set: yes): Claude Desktop did not pass"},
+		{"everything missing", func(e map[string]string) {
+			delete(e, "ARC_MCP_EXTENSION")
+			delete(e, "ARC_URL")
+			delete(e, "ARC_TOKEN")
+		}, "ARC_URL set: no, ARC_TOKEN set: no): Claude Desktop did not pass"},
+		{"marker empty", func(e map[string]string) { e["ARC_MCP_EXTENSION"] = "" }, "mcpb#297"},
+		{"marker 0", func(e map[string]string) { e["ARC_MCP_EXTENSION"] = "0" }, "mcpb#297"},
+		{"marker true", func(e map[string]string) { e["ARC_MCP_EXTENSION"] = "true" }, "mcpb#297"},
+		{"URL left out (empty values dropped)", func(e map[string]string) { delete(e, "ARC_URL") }, ""},
+		{"token missing", func(e map[string]string) { delete(e, "ARC_TOKEN") }, "ARC_TOKEN is empty"},
+		{"token empty", func(e map[string]string) { e["ARC_TOKEN"] = "" }, "ARC_TOKEN is empty"},
+		{"token placeholder", func(e map[string]string) { e["ARC_TOKEN"] = "${user_config.arc_token}" }, "ARC_TOKEN holds"},
+		{"URL placeholder", func(e map[string]string) { e["ARC_URL"] = "${user_config.arc_url}" }, "ARC_URL holds"},
+		{"token file inherited", func(e map[string]string) { e["ARC_TOKEN_FILE"] = "/home/u/.arc-token" }, "remove it there"},
+		{"token file missing", func(e map[string]string) { delete(e, "ARC_TOKEN_FILE") }, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := checkExtensionEnv(with(tc.edit))
+			switch {
+			case tc.want == "" && err != nil:
+				t.Fatalf("refused: %v", err)
+			case tc.want != "" && err == nil:
+				t.Fatalf("accepted; want a refusal naming %q", tc.want)
+			case err != nil && !strings.Contains(err.Error(), tc.want):
+				t.Fatalf("error %q does not name %q", err, tc.want)
+			case err != nil && (strings.Contains(err.Error(), "secret-token-value") || strings.Contains(err.Error(), "/home/u/.arc-token")):
+				t.Fatalf("error %q carries a value", err)
+			}
+		})
+	}
+}
