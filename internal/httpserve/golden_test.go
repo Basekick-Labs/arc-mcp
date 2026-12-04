@@ -125,3 +125,35 @@ func TestGoldenListenerTexts(t *testing.T) {
 		}
 	}
 }
+
+// A Gate counts as inbound authentication wherever Verify did.
+func TestGateIsAuthentication(t *testing.T) {
+	gate := func(h http.Handler) http.Handler { return h }
+	lan := &net.TCPAddr{IP: net.ParseIP("192.168.1.10"), Port: 8080}
+	lo := &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 8080}
+	if err := checkListener(lo, Options{AllowAnyHost: true, Gate: gate}); err != nil {
+		t.Errorf("gate + --allow-any-host on loopback: %v", err)
+	}
+	err := checkListener(lan, Options{Gate: gate, RequireTLS: true})
+	if err == nil || !strings.Contains(err.Error(), "a caller's access token") {
+		t.Errorf("gate without TLS on a LAN address: %v", err)
+	}
+	if err := checkListener(lan, Options{Gate: gate}); err != nil {
+		t.Errorf("gate with --tls-upstream on a LAN address: %v", err)
+	}
+	// The gate replaces Verify: a request it passes is served, and Verify
+	// is not consulted.
+	called := false
+	h := Handler(mcpServer(t), Options{Gate: gate, Verify: func(context.Context, string) (string, error) { called = true; return "", errors.New("no") }})
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/healthz", nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	req = httptest.NewRequestWithContext(t.Context(), http.MethodPost, Path, strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"ping"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if called || rec.Code == http.StatusUnauthorized {
+		t.Errorf("Verify consulted (%v) or 401 (%d)", called, rec.Code)
+	}
+}
