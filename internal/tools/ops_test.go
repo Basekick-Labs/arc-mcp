@@ -302,6 +302,8 @@ func TestRegisterAll_Groups(t *testing.T) {
 		{Groups{Data: true, Ops: true}, "arc_health,arc_metrics," + data},
 		{Groups{Enterprise: true}, "arc_enterprise"},
 		{Groups{Data: true, Ops: true, Enterprise: true}, "arc_enterprise,arc_health,arc_metrics," + data},
+		{Groups{Admin: true}, "arc_storage"},
+		{Groups{Ops: true, Enterprise: true, Admin: true}, "arc_enterprise,arc_health,arc_metrics,arc_storage"},
 	} {
 		if got := strings.Join(toolNames(t, tt.groups), ","); got != tt.want {
 			t.Errorf("%s: tools %s, want %s", tt.groups, got, tt.want)
@@ -354,7 +356,7 @@ func TestRegisterAll_DefaultToolsListIsUnchanged(t *testing.T) {
 		return out
 	}
 	data, ops := list(Groups{Data: true}), list(Groups{Ops: true})
-	for _, on := range []Groups{{Data: true, Ops: true}, {Data: true, Ops: true, Enterprise: true}} {
+	for _, on := range []Groups{{Data: true, Ops: true}, {Data: true, Ops: true, Enterprise: true}, {Data: true, Ops: true, Enterprise: true, Admin: true}} {
 		all := list(on)
 		if got, want := render(pick(all, data)), render(data); got != want {
 			t.Errorf("with %s on, the data tools changed:\n%s", on, got)

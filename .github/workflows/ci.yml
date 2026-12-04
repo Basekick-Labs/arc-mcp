@@ -362,6 +362,23 @@ jobs:
           helm template t helm/arc-mcp "${oauth[@]}" --set http.tlsUpstream=true --set arc.insecure=true --set enableServiceLinks=true | grep -q 'enableServiceLinks: true'
           helm lint --strict helm/arc-mcp "${oauth[@]}" --set http.tlsUpstream=true --set arc.insecure=true
           helm lint --strict helm/arc-mcp "${oauth[@]}" --set http.tlsUpstream=true --set arc.insecure=true --set podSecurityContext.fsGroup=null
+          # arc.tools as a list or as one comma-separated string; the admin
+          # group refuses data beside it and an endpoint without a token.
+          helm template t helm/arc-mcp --set http.tokenSecretRef.name=tok --set 'arc.tools=data\,ops' >/dev/null
+          for v in '{admin,data}' 'admin\,data'; do
+            if out=$(helm template t helm/arc-mcp --set http.tokenSecretRef.name=tok --set "arc.tools=$v" 2>&1); then echo "admin with data guard missing ($v)"; exit 1; fi
+            grep -q 'arc.tools has admin with data' <<<"$out"
+          done
+          if out=$(helm template t helm/arc-mcp --set http.insecureListen=true --set 'arc.tools=admin' 2>&1); then echo "admin token guard missing"; exit 1; fi
+          grep -q 'arc.tools has admin: every client' <<<"$out"
+          # In passthrough and oauth each caller's own Arc token, or the one
+          # each identity maps to, decides: admin renders, beside data too.
+          for v in '{admin,data}' 'admin\,data'; do
+            out=$(helm template t helm/arc-mcp "${oauth[@]}" --set http.tlsUpstream=true --set arc.insecure=true --set "arc.tools=$v")
+            grep -A1 'name: ARC_MCP_TOOLS' <<<"$out" | grep -qF 'value: "admin,data"'
+            out=$(helm template t helm/arc-mcp --set auth.mode=passthrough --set http.tlsUpstream=true --set arc.insecure=true --set "arc.tools=$v")
+            grep -A1 'name: ARC_MCP_TOOLS' <<<"$out" | grep -qF 'value: "admin,data"'
+          done
           helm lint helm/arc-mcp --set http.insecureListen=true
           # The guards must refuse, with their own message: no inbound token,
           # and the removed gateway values.

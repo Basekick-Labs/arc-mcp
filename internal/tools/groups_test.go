@@ -20,6 +20,8 @@ func TestParseGroups(t *testing.T) {
 		{"enterprise", Groups{Enterprise: true}, false},
 		{"data,ops,enterprise", Groups{Data: true, Ops: true, Enterprise: true}, false},
 		{" ENTERPRISE ,data", Groups{Data: true, Enterprise: true}, false},
+		{"admin", Groups{Admin: true}, false},
+		{"admin,enterprise,ops", Groups{Ops: true, Enterprise: true, Admin: true}, false},
 		// Naming no group at all is the default, never an error and never
 		// less than the default.
 		{"", Groups{Data: true}, true},
@@ -45,7 +47,7 @@ func TestParseGroups_UnknownNameIsRefused(t *testing.T) {
 			continue
 		}
 		bad := strings.TrimSpace(value[strings.LastIndex(value, ",")+1:])
-		if msg := err.Error(); !strings.Contains(msg, `"`+bad+`"`) || !strings.Contains(msg, "data, ops and enterprise") {
+		if msg := err.Error(); !strings.Contains(msg, `"`+bad+`"`) || !strings.Contains(msg, "data, ops, enterprise and admin") {
 			t.Errorf("ParseGroups(%q) error %q should name %q and the valid groups", value, msg, bad)
 		}
 	}
@@ -61,6 +63,7 @@ func TestGroupsString(t *testing.T) {
 		{Groups{Data: true, Ops: true}, "data,ops"},
 		{Groups{Enterprise: true}, "enterprise"},
 		{Groups{Data: true, Ops: true, Enterprise: true}, "data,ops,enterprise"},
+		{Groups{Ops: true, Enterprise: true, Admin: true}, "ops,enterprise,admin"},
 	} {
 		if got := tt.g.String(); got != tt.want {
 			t.Errorf("%+v.String() = %q, want %q", tt.g, got, tt.want)

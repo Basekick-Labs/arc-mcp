@@ -79,6 +79,22 @@ func TestServerInstructions_Enterprise(t *testing.T) {
 			t.Errorf("enterprise paragraph lacks %q", want)
 		}
 	}
+	// The admin paragraph comes last; an admin server without data has the
+	// same lead.
+	for groups, want := range map[tools.Groups]string{
+		{Admin: true}: serverOnlyLead + "\n\n" + adminInstructions,
+		{Ops: true, Enterprise: true, Admin: true}: serverOnlyLead + "\n\n" + opsInstructions + "\n\n" + enterpriseInstructions + "\n\n" + adminInstructions,
+		{Data: true, Admin: true}:                  data + "\n\n" + adminInstructions,
+	} {
+		if got := serverInstructions(500, groups); got != want {
+			t.Errorf("%s instructions:\n%s", groups, got)
+		}
+	}
+	for _, want := range []string{"arc_storage", "admin token", "needs_admin", "next_cursor"} {
+		if !strings.Contains(adminInstructions, want) {
+			t.Errorf("admin paragraph lacks %q", want)
+		}
+	}
 	if strings.Contains(serverOnlyLead, "operations tools") {
 		t.Error("the lead without data names only the operations tools")
 	}
