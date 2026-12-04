@@ -20,6 +20,10 @@ const maxQueryErrorBodyBytes = 256 << 10
 // says nothing the model can act on, so it keeps the generic message.
 var duckdbErrorClass = regexp.MustCompile(`^(?:Binder|Parser|Catalog|Conversion|Invalid Input|Out of Range|Not implemented|Syntax|Divide by Zero|Mismatch Type|Invalid type|Decimal|Expression|Parameter Not Resolved|Parameter Not Allowed) Error: `)
 
+// duckdbErrorPrefix identifies DuckDB's class-prefixed error messages, including
+// classes queryErrorText deliberately does not pass through to the model.
+var duckdbErrorPrefix = regexp.MustCompile(`^[[:alpha:]][[:alpha:] ]* Error: `)
+
 // arrowQueryFailed is the prefix Arc puts on a DuckDB error from the query
 // path.
 const arrowQueryFailed = "arrow query failed: "
@@ -108,6 +112,14 @@ func queryErrorFromBody(body []byte) string {
 // failure, which the model can avoid by asking for less.
 func isOutOfMemory(body []byte) bool {
 	return strings.HasPrefix(strings.TrimPrefix(strings.TrimSpace(errorField(body)), arrowQueryFailed), "Out of Memory Error: ")
+}
+
+// isDuckDBError reports whether Arc returned a DuckDB-classified query error.
+// The caller can then use queryErrorFromBody to retain only safe, actionable
+// details; unknown or storage-related classes remain generic.
+func isDuckDBError(body []byte) bool {
+	raw := strings.TrimPrefix(strings.TrimSpace(errorField(body)), arrowQueryFailed)
+	return duckdbErrorPrefix.MatchString(raw)
 }
 
 // errorField is the "error" string of Arc's JSON error body, "" for any
