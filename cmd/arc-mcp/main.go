@@ -62,19 +62,33 @@ func main() {
 	oauthFlags := registerOAuthFlags(flag.CommandLine)
 	version := flag.Bool("version", false, "Print version and exit")
 	extension := flag.Bool("extension", false, "Set only by the Claude Desktop extension's manifest: refuse to start unless the extension's settings arrived in the environment")
-	flag.Parse()
+	if err := hideSecretDefaults(flag.CommandLine); err != nil {
+		panic(err)
+	}
+	// Every flag applies wherever it sits, past any argument that is not
+	// one (args.go): the flag package alone would stop there and drop the rest.
+	// An undefined or malformed flag is refused first, as the flag package
+	// refuses one, without quoting what could be a token.
+	strays, err := parseArgs(flag.CommandLine, os.Args[1:])
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Refusing to start: %v\n", err)
+		os.Exit(2)
+	}
 
 	if *version {
 		fmt.Println(Version)
 		os.Exit(0)
 	}
-	// A leftover argument ends the flags: "--insecure false --tls-cert c"
-	// sets --insecure and ignores every flag after "false". Refused in
-	// every mode and transport, before anything else is checked, since
-	// any later refusal would be judged on the flags that were dropped.
-	if err := checkNoArgs(flag.Args()); err != nil {
+	// Before anything else is checked: a stray that may be a misread
+	// boolean value or a mistyped flag, or any stray in oauth, is refused;
+	// others are named.
+	warnings, err := checkStrays(flag.CommandLine, strays, *transport, *authMode)
+	if err != nil {
 		fmt.Fprintf(os.Stderr, "Refusing to start: %v\n", err)
 		os.Exit(2)
+	}
+	for _, w := range warnings {
+		log.Print(w)
 	}
 	// Then, before badEnv and before any file or network access:
 	// --extension with a mode or transport its manifest never passes, then
@@ -128,7 +142,6 @@ func main() {
 		fmt.Fprintf(os.Stderr, "Refusing to start: unknown --auth-mode/ARC_MCP_AUTH_MODE %q; use static, passthrough or oauth\n", *authMode)
 		os.Exit(2)
 	}
-	var err error
 	switch *authMode {
 	case "passthrough":
 		err = checkPassthrough(*transport, *arcToken, *arcURL, *insecureListen)
@@ -754,7 +767,7 @@ func planFor(mode string) (authPlan, bool) {
 // credential a caller sends, and each identity's Arc token comes from the
 // mapping); no --insecure-listen; an Arc URL without a query string or
 // userinfo, which Arc could take a token from in place of the mapped one.
-// (A leftover argument was refused before, by checkNoArgs.)
+// (A stray argument was refused before, by checkStrays.)
 func checkOAuthMode(transport, arcTokenFlag, arcURL string, insecureListen bool) error {
 	switch {
 	case transport != "http":
@@ -770,21 +783,4 @@ func checkOAuthMode(transport, arcTokenFlag, arcURL string, insecureListen bool)
 		return errors.New("--auth-mode oauth: the Arc URL must not carry a query string or userinfo (Arc could read a token from them instead of the mapped one)")
 	}
 	return nil
-}
-
-// checkNoArgs refuses what flag parsing left over. Go's flag package stops
-// at the first argument that is not a flag ("false", "stdio", "", "-", or
-// whatever follows "--"), and every flag after it is silently ignored:
-// "--insecure false --tls-cert c --tls-key k" would set --insecure and
-// drop the TLS flags. arc-mcp takes no positional argument, so any
-// leftover is such a mistake. When the leftover is a boolean value, the
-// likely cause is a boolean flag given its value with a space.
-func checkNoArgs(args []string) error {
-	if len(args) == 0 {
-		return nil
-	}
-	if _, err := strconv.ParseBool(args[0]); err == nil {
-		return fmt.Errorf("unexpected argument %q: arc-mcp takes flags only, and every flag after it would be ignored; a boolean flag takes its value as --flag=%s", args[0], args[0])
-	}
-	return fmt.Errorf("unexpected argument %q: arc-mcp takes flags only, and every flag after it would be ignored", args[0])
 }

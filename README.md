@@ -73,7 +73,11 @@ Boolean variables take `true`/`false` (or `1`/`0`); any other value is refused a
 
 Every flag also has the environment variable in the table above. The inbound HTTP token has no flag, so it never shows in the process list.
 
-arc-mcp takes flags only, and refuses to start with a leftover argument: Go stops reading flags at the first word that is not one, so `--insecure false --tls-cert c` would set `--insecure` and ignore every flag after `false`. Give a boolean flag its value with `=` (`--insecure=false`), or leave the value out for `true`.
+A boolean flag takes its value with `=` (`--insecure=false`) or as the next argument (`--insecure false`); alone, it is `true`. arc-mcp takes flags only, and every flag applies wherever it sits. Any other argument (a stray word, an empty argument, `-`, `--`) is ignored with a startup warning that gives its position; the warning shows its text only when that is empty, `-`, `--` or a boolean word (`true`, `false`, `1`, ...), so a token pasted by mistake does not reach the logs. A flag arc-mcp does not define, or a malformed one, refuses the start; the message quotes it only when it has the shape of a flag name of at most 28 characters (`--max-row`; a value after `=` is never shown), and otherwise gives its position and length, since a token can start with `-` (Arc tokens have 32 characters or more). A value given to a flag arc-mcp does define is that flag's input, and its check may quote it (`invalid value "abc" for flag -max-rows`, `unknown --transport/ARC_MCP_TRANSPORT "x"`). Since every argument is now read, that includes a value placed after a stray argument, which earlier releases never read. A stray argument refuses the start, instead of a warning:
+
+- when a boolean flag is followed by a word that is not `true` or `false` (`--tls-upstream no`), since the flag would be on. `--insecure` over stdio in static mode is the exception: earlier releases read `--insecure no` as on, so it still starts that way, with a warning;
+- when such an argument names a flag written with an en or em dash, a Unicode hyphen or minus sign, or a slash in place of `--` (`—tls-cert`, `/tls-cert`), since the flag would be lost;
+- on any such argument in oauth mode.
 
 ### Token hygiene
 
