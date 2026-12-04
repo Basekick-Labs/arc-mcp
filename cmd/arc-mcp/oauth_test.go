@@ -96,7 +96,7 @@ func TestOAuthSettingsRefusedInOtherModes(t *testing.T) {
 	clearOAuthEnv(t)
 	fs := flag.NewFlagSet("t", flag.ContinueOnError)
 	registerOAuthFlags(fs)
-	if err := checkOAuthUnset(fs, "static"); err != nil {
+	if err := checkOAuthUnset(fs, "static", false); err != nil {
 		t.Fatalf("nothing set: %v", err)
 	}
 	t.Setenv(envOAuthUntyped, "false")
@@ -104,13 +104,13 @@ func TestOAuthSettingsRefusedInOtherModes(t *testing.T) {
 	if err := fs.Parse([]string{"--oauth-untyped-tokens=false"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := checkOAuthUnset(fs, "static"); err != nil {
+	if err := checkOAuthUnset(fs, "static", false); err != nil {
 		t.Fatalf("booleans set to false: %v", err)
 	}
 	for _, k := range []string{envOAuthIssuer, envOAuthUntyped, envOAuthMapping, "ARC_MCP_OAUTH_TYPO"} {
 		clearOAuthEnv(t)
 		t.Setenv(k, "true")
-		if err := checkOAuthUnset(fs, "static"); err == nil || !strings.Contains(err.Error(), k) {
+		if err := checkOAuthUnset(fs, "static", false); err == nil || !strings.Contains(err.Error(), k) {
 			t.Errorf("%s in static: %v", k, err)
 		}
 	}
@@ -118,7 +118,7 @@ func TestOAuthSettingsRefusedInOtherModes(t *testing.T) {
 	if err := fs.Parse([]string{"--oauth-issuer", "https://idp.example"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := checkOAuthUnset(fs, "passthrough"); err == nil || !strings.Contains(err.Error(), "--oauth-issuer") {
+	if err := checkOAuthUnset(fs, "passthrough", false); err == nil || !strings.Contains(err.Error(), "--oauth-issuer") {
 		t.Errorf("flag in passthrough: %v", err)
 	}
 }
@@ -139,7 +139,7 @@ func TestServiceLinksAreNotSettings(t *testing.T) {
 	}
 	fs := flag.NewFlagSet("t", flag.ContinueOnError)
 	registerOAuthFlags(fs)
-	if err := checkOAuthUnset(fs, "static"); err != nil {
+	if err := checkOAuthUnset(fs, "static", false); err != nil {
 		t.Errorf("service links in static: %v", err)
 	}
 	if err := checkOAuthEnv(); err != nil {
@@ -151,10 +151,34 @@ func TestServiceLinksAreNotSettings(t *testing.T) {
 		if err := checkOAuthEnv(); err == nil || !strings.Contains(err.Error(), k) {
 			t.Errorf("%s in oauth: %v", k, err)
 		}
-		if err := checkOAuthUnset(fs, "static"); err == nil || !strings.Contains(err.Error(), k) {
+		if err := checkOAuthUnset(fs, "static", false); err == nil || !strings.Contains(err.Error(), k) {
 			t.Errorf("%s in static: %v", k, err)
 		}
 		unsetEnv(t, k)
+	}
+}
+
+// --extension is the Claude Desktop extension's flag: its manifest pins
+// static mode, so another mode is refused at once (it would refuse the
+// ARC_TOKEN the extension needs), and an oauth setting inherited from the
+// environment Claude Desktop starts from gets a remedy that works there.
+func TestExtensionAndOAuth(t *testing.T) {
+	if err := checkExtensionMode("static"); err != nil {
+		t.Errorf("static: %v", err)
+	}
+	for _, m := range []string{"oauth", "passthrough"} {
+		if err := checkExtensionMode(m); err == nil || !strings.Contains(err.Error(), "drop --extension") {
+			t.Errorf("%s: %v", m, err)
+		}
+	}
+	clearOAuthEnv(t)
+	t.Setenv(envOAuthIssuer, "https://idp.example")
+	fs := flag.NewFlagSet("t", flag.ContinueOnError)
+	registerOAuthFlags(fs)
+	err := checkOAuthUnset(fs, "static", true)
+	if err == nil || !strings.Contains(err.Error(), envOAuthIssuer) || !strings.Contains(err.Error(), "environment Claude Desktop was started from") ||
+		strings.Contains(err.Error(), "ARC_MCP_AUTH_MODE=oauth") {
+		t.Errorf("inherited oauth setting under --extension: %v", err)
 	}
 }
 

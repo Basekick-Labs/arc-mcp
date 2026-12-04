@@ -73,7 +73,11 @@ func main() {
 	// (modelcontextprotocol/mcpb#297), arc-mcp would otherwise fall back to
 	// http://localhost:8000 and whatever token it inherits.
 	if *extension {
-		if err := checkExtensionEnv(os.LookupEnv); err != nil {
+		err := checkExtensionMode(*authMode)
+		if err == nil {
+			err = checkExtensionEnv(os.LookupEnv)
+		}
+		if err != nil {
 			fmt.Fprintf(os.Stderr, "Refusing to start: %v\n", err)
 			os.Exit(2)
 		}
@@ -122,7 +126,7 @@ func main() {
 		err = checkOAuthMode(*transport, *arcToken, *arcURL, *insecureListen, flag.Args())
 	}
 	if err == nil && !plan.oauth {
-		err = checkOAuthUnset(flag.CommandLine, *authMode)
+		err = checkOAuthUnset(flag.CommandLine, *authMode, *extension)
 	}
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Refusing to start: %v\n", err)
