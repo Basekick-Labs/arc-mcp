@@ -22,6 +22,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/basekick-labs/arc-mcp/internal/loopback"
 	jose "github.com/go-jose/go-jose/v4"
 	josejson "github.com/go-jose/go-jose/v4/json"
 	"github.com/go-jose/go-jose/v4/jwt"
@@ -121,17 +122,28 @@ func allowedAlgorithm(alg string) bool {
 
 // Config configures a Verifier.
 type Config struct {
-	// Issuer is compared with iss exactly: a trailing slash counts.
+	// Issuer is compared with iss exactly: a trailing slash counts. It is
+	// an https URL (http only to exactly localhost or a loopback IP) with
+	// no query, fragment or userinfo (RFC 8414 §2).
 	Issuer string
 	// Audience must be one of the aud values, exactly.
 	Audience string
 	// JWKSURL is where the authorization server publishes its signing
-	// keys: https, or http to exactly localhost or a loopback IP.
+	// keys: https, or http to exactly localhost or a loopback IP. Empty
+	// means discover it from the issuer's metadata on the first fetch
+	// (see discoveryURLs).
 	JWKSURL string
-	// TLSConfig, when set, is used for the https fetch (a private CA, for
-	// example). The fetch never goes through a proxy from the environment,
-	// follows no redirect and gives up after 10 s.
+	// TLSConfig, when set, is used for the https fetches (a private CA, for
+	// example). The fetches follow no redirect and give up after 10 s.
 	TLSConfig *tls.Config
+	// ProxyFromEnvironment sends the https fetches (discovery and keys)
+	// through the proxy HTTPS_PROXY and NO_PROXY name, for a deployment
+	// that reaches its authorization server only through an egress proxy.
+	// The proxy then sees a CONNECT tunnel, never the keys, unless it
+	// intercepts TLS with a CA the system trusts: such a proxy can change
+	// the keys. An http fetch (loopback only) never goes through a proxy.
+	// Off by default: no fetch uses the environment's proxy.
+	ProxyFromEnvironment bool
 	// UntypedAccessToken decides tokens whose typ header is "JWT" or absent,
 	// which RFC 9068 §4 refuses: true only when the verified token shows it
 	// is an access token, not (say) an ID token for the same audience. It
@@ -201,12 +213,23 @@ func New(cfg Config) (*Verifier, error) {
 	if cfg.Audience == "" {
 		return nil, errors.New("oauth: audience is required")
 	}
-	if err := checkJWKSURL(cfg.JWKSURL); err != nil {
+	if err := checkIssuerURL(cfg.Issuer); err != nil {
 		return nil, err
 	}
-	// No Proxy: the keys are the trust root, never relayed by HTTP(S)_PROXY.
+	if cfg.JWKSURL != "" {
+		if err := checkJWKSURL(cfg.JWKSURL); err != nil {
+			return nil, err
+		}
+	}
+	// No proxy unless asked for, and then for https only: the keys are the
+	// trust root, never relayed in cleartext.
+	var proxy func(*http.Request) (*url.URL, error)
+	if cfg.ProxyFromEnvironment {
+		proxy = httpsProxyFromEnvironment
+	}
 	client := &http.Client{
 		Transport: &http.Transport{
+			Proxy:               proxy,
 			DialContext:         (&net.Dialer{Timeout: fetchTimeout}).DialContext,
 			TLSClientConfig:     cfg.TLSConfig.Clone(),
 			TLSHandshakeTimeout: fetchTimeout,
@@ -222,37 +245,48 @@ func New(cfg Config) (*Verifier, error) {
 		issuer:   cfg.Issuer,
 		audience: cfg.Audience,
 		untyped:  cfg.UntypedAccessToken,
-		keys:     &keySet{url: cfg.JWKSURL, client: client, now: now},
+		keys:     &keySet{url: cfg.JWKSURL, fixed: cfg.JWKSURL != "", issuer: cfg.Issuer, client: client, now: now},
 		now:      now,
 		parse:    jose.ParseSignedCompact,
 	}, nil
 }
 
-func checkJWKSURL(raw string) error {
+func checkJWKSURL(raw string) error { return checkFetchURL("JWKS URL", raw, false) }
+
+// checkIssuerURL: an issuer whose metadata is fetched must be a URL that
+// could be fetched, with no query string (RFC 8414 §2).
+func checkIssuerURL(raw string) error { return checkFetchURL("issuer", raw, true) }
+
+func checkFetchURL(what, raw string, noQuery bool) error {
 	if raw == "" {
-		return errors.New("oauth: JWKS URL is required")
+		return fmt.Errorf("oauth: %s is required", what)
 	}
 	u, err := url.Parse(raw)
 	if err != nil || u.Host == "" {
-		return errors.New("oauth: JWKS URL is not an absolute URL")
+		return fmt.Errorf("oauth: %s is not an absolute URL", what)
 	}
-	if u.User != nil || u.Fragment != "" {
-		return errors.New("oauth: JWKS URL must not carry userinfo or a fragment")
+	if u.User != nil || u.Fragment != "" || u.RawFragment != "" || strings.HasSuffix(raw, "#") {
+		return fmt.Errorf("oauth: %s must not carry userinfo or a fragment", what)
+	}
+	if noQuery && (u.RawQuery != "" || u.ForceQuery) {
+		return fmt.Errorf("oauth: %s must not carry a query string", what)
 	}
 	switch {
 	case u.Scheme == "https":
-	case u.Scheme == "http" && isLoopback(u.Hostname()):
+	case u.Scheme == "http" && loopback.Host(u.Hostname()):
 	default:
-		return fmt.Errorf("oauth: JWKS URL must use https (http only to a loopback host), got %s://%s", u.Scheme, u.Host)
+		return fmt.Errorf("oauth: %s must use https (http only to exactly localhost or a loopback IP), got %s://%s", what, u.Scheme, u.Host)
 	}
 	return nil
 }
 
-// isLoopback: exactly localhost or a loopback IP literal. Names under
-// .localhost are not taken: where they resolve depends on the resolver.
-func isLoopback(host string) bool {
-	ip := net.ParseIP(host)
-	return strings.EqualFold(host, "localhost") || (ip != nil && ip.IsLoopback())
+// httpsProxyFromEnvironment is http.ProxyFromEnvironment for https
+// requests; an http request never goes through a proxy.
+func httpsProxyFromEnvironment(r *http.Request) (*url.URL, error) {
+	if r.URL.Scheme != "https" {
+		return nil, nil
+	}
+	return http.ProxyFromEnvironment(r)
 }
 
 // Refresh fetches the key set now (at startup, for example). The error
@@ -375,6 +409,35 @@ func (v *Verifier) isAccessToken(t *Token) bool {
 		return v.untyped != nil && v.untyped(t)
 	}
 	return false
+}
+
+// AccessTokenEvidence is an UntypedAccessToken rule for authorization
+// servers that sign access tokens with typ "JWT" or none, as Keycloak does
+// by default. It needs positive evidence, at least one scope granted in a
+// scope or scp claim (OpenID Connect defines neither for ID tokens), and
+// refuses what marks an ID
+// token: a nonce, at_hash or c_hash claim; a payload typ claim other than
+// "Bearer" (Keycloak's ID tokens say "ID"); or an aud that names the azp
+// client, which is who an ID token is issued to. Written from the access
+// token and ID token a Keycloak 26.8 realm issued to one client (#2).
+func AccessTokenEvidence(t *Token) bool {
+	if len(t.Scopes) == 0 {
+		return false
+	}
+	for _, c := range []string{"nonce", "at_hash", "c_hash"} {
+		if t.HasClaim(c) {
+			return false
+		}
+	}
+	if t.HasClaim("typ") {
+		if typ, ok := t.StringClaim("typ"); !ok || typ != "Bearer" {
+			return false
+		}
+	}
+	if azp, ok := t.StringClaim("azp"); ok && slices.Contains(t.Audience, azp) {
+		return false
+	}
+	return true
 }
 
 // scopes is scp: a space-delimited string or an array of strings.
