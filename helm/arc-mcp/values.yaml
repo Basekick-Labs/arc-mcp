@@ -124,9 +124,11 @@ terminationGracePeriodSeconds: 130
 enableServiceLinks: false
 
 # More arc-mcp flags, and more environment variables for its container.
-# A boolean flag takes its value with "=" ("--allow-any-host=true"):
-# arc-mcp refuses to start with a leftover argument such as a separate
-# "true", which would otherwise end the flags and drop the ones after it.
+# A boolean flag takes its value with "=" ("--allow-any-host=true") or as
+# the next item ("--allow-any-host", "true"). Any other item that is not a
+# flag or a flag's value (an empty one, say) is ignored with a warning, and
+# the flags after it still apply; one right after a boolean flag that is
+# not true or false refuses the start.
 extraArgs: []
 extraEnv: []
 
