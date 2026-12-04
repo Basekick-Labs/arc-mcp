@@ -4,6 +4,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"regexp"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -27,9 +28,12 @@ import (
 //     with no positional argument it has no use, and stopping there would
 //     drop the flags after it.
 //
-// An unknown flag or a malformed one is passed through untouched, so the
-// flag package reports it as before; its error quotes the argument, as it
-// always has.
+// An undefined flag or a malformed one ends the walk, and the start is
+// refused (exit 2, as the flag package would) by badFlag, which never
+// quotes an argument that could be a secret: Arc mints tokens in base64url,
+// so one in 64 starts with "-" and would otherwise be printed as
+// "flag provided but not defined: -<token>". -h and -help still reach the
+// flag package, which prints the usage.
 
 // stray is an argument that is neither a flag nor a flag's value.
 type stray struct {
@@ -95,13 +99,52 @@ func isBoolFlag(f *flag.Flag) bool {
 	return ok && b.IsBoolFlag()
 }
 
+// badFlag is the first argument that looks like a flag but is not one
+// arc-mcp defines ("--max-row"), or is not a valid flag at all ("---x").
+type badFlag struct {
+	pos       int
+	text      string
+	malformed bool
+	after     string
+}
+
+// flagShaped matches what is shown of a bad flag: one or two hyphens and
+// a short lowercase name, the shape of a mistyped flag. A token does not
+// fit it (base64url carries upper case and "_", and Arc's are 44
+// characters), so anything else is described by its length only. A value
+// after "=" is never shown.
+var flagShaped = regexp.MustCompile(`^--?[a-z][a-z0-9-]{0,30}$`)
+
+func (b badFlag) Error() string {
+	name, _, hasValue := strings.Cut(b.text, "=")
+	var d string
+	switch {
+	case flagShaped.MatchString(name) && hasValue:
+		d = strconv.Quote(name + "=…")
+	case flagShaped.MatchString(name):
+		d = strconv.Quote(name)
+	default:
+		d = fmt.Sprintf("not shown: %d characters", utf8.RuneCountInString(b.text))
+	}
+	if b.after != "" {
+		d += "; after " + b.after
+	}
+	if b.malformed {
+		return fmt.Sprintf("argument %d (%s) is not a valid flag: a flag starts with one or two hyphens and a name", b.pos, d)
+	}
+	return fmt.Sprintf("argument %d (%s) is not a flag arc-mcp knows; -h lists them", b.pos, d)
+}
+
 // walkArgs splits args into what the flag package should parse (flags,
 // their values, and a boolean's separate true/false joined as
 // --name=value) and the strays. It mirrors flag.(*FlagSet).parseOne token
 // by token, so a flag's value is consumed exactly where the flag package
 // would consume it: in "--listen --insecure false", --listen takes
-// "--insecure" and "false" is a stray, not a boolean's value.
-func walkArgs(fs *flag.FlagSet, args []string) (out []string, strays []stray) {
+// "--insecure" and "false" is a stray, not a boolean's value. It stops at
+// the first undefined or malformed flag and returns it as bad; out then
+// holds what came before, so a -h or a flag error there still comes first,
+// as with the flag package.
+func walkArgs(fs *flag.FlagSet, args []string) (out []string, strays []stray, bad *badFlag) {
 	out = make([]string, 0, len(args))
 	after, bare := "", ""
 	for i := 0; i < len(args); i++ {
@@ -121,18 +164,19 @@ func walkArgs(fs *flag.FlagSet, args []string) (out []string, strays []stray) {
 		}
 		name := a[dashes:]
 		if name[0] == '-' || name[0] == '=' {
-			// "---x", "-=x": the flag package refuses it ("bad flag syntax").
-			out = append(out, a)
-			after, bare = "", ""
-			continue
+			// "---x", "-=x": the flag package would refuse it ("bad flag syntax").
+			return out, strays, &badFlag{pos: i + 1, text: a, malformed: true, after: after}
 		}
 		name, _, hasValue := strings.Cut(name, "=")
 		f := fs.Lookup(name)
 		if f == nil {
-			// Unknown, or -h/-help: the flag package reports it.
-			out = append(out, a)
-			after, bare = "", ""
-			continue
+			if name == "h" || name == "help" {
+				// The flag package prints the usage (exit 0).
+				out = append(out, a)
+				after, bare = "", ""
+				continue
+			}
+			return out, strays, &badFlag{pos: i + 1, text: a, after: after}
 		}
 		after, bare = "--"+name, ""
 		if isBoolFlag(f) {
@@ -163,15 +207,19 @@ func walkArgs(fs *flag.FlagSet, args []string) (out []string, strays []stray) {
 			after += " and its value"
 		}
 	}
-	return out, strays
+	return out, strays, nil
 }
 
 // parseArgs parses args into fs (an ExitOnError set exits on a flag error,
-// as flag.Parse does) and returns the strays it set aside.
+// as flag.Parse does) and returns the strays it set aside, or the first
+// undefined or malformed flag as a badFlag error.
 func parseArgs(fs *flag.FlagSet, args []string) ([]stray, error) {
-	out, strays := walkArgs(fs, args)
+	out, strays, bad := walkArgs(fs, args)
 	if err := fs.Parse(out); err != nil {
 		return nil, err
+	}
+	if bad != nil {
+		return nil, *bad
 	}
 	return strays, checkAllParsed(fs)
 }

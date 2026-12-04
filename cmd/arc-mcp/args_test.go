@@ -134,7 +134,7 @@ func TestFlagsAfterAStrayApply(t *testing.T) {
 		{"http, boolean with a space, then TLS", listen("--allow-any-host", "true", "--tls-cert", "/nonexistent/c", "--tls-key", "/nonexistent/k"), 2,
 			"", "Refusing to start: loading the TLS certificate: open /nonexistent/c"},
 		{"stray, then an unknown flag", []string{"stray", "--bogus"}, 2,
-			"", "flag provided but not defined: -bogus"},
+			"", `Refusing to start: argument 2 ("--bogus") is not a flag arc-mcp knows`},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -273,6 +273,14 @@ func TestNoSecretInOutput(t *testing.T) {
 		{"--insecure", strayTok},
 		{"--transport", "http", "--listen", "127.0.0.1:0", "--auth-mode", "oauth", strayTok},
 		{"\u2014" + strayTok},
+		// A token that starts with "-" (one in 64 base64url tokens), before
+		// and after a stray, as an undefined flag, with "=", or malformed.
+		{"-" + strayTok, "--max-rows", "7"},
+		{"stray", "-" + strayTok},
+		{"--max-rows", "7", "stray", "--" + strayTok},
+		{"stray", "-" + strayTok + "=x"},
+		{"---" + strayTok},
+		{"--max-row=" + strayTok},
 	} {
 		code, stdout, stderr := runArcMCPEnv(t, env, args...)
 		for _, s := range []string{tok, pw, strayTok, jwksPW, jwksSig} {
@@ -334,16 +342,35 @@ func TestWalkArgs(t *testing.T) {
 		// "--" after a bare boolean is no value meant for it.
 		{[]string{"--b", "--", "--n", "2"}, []string{"--b", "--n", "2"}, []stray{{2, "--", "--b", ""}}},
 		{[]string{"-", "x", "--n", "2"}, []string{"--n", "2"}, []stray{{1, "-", "", ""}, {2, "x", "", ""}}},
-		// Unknown and malformed flags pass through for the flag package.
-		{[]string{"--z", "false"}, []string{"--z"}, []stray{{2, "false", "", ""}}},
-		{[]string{"---q", "-="}, []string{"---q", "-="}, nil},
+		// -h and -help reach the flag package, which prints the usage.
 		{[]string{"-h"}, []string{"-h"}, nil},
+		{[]string{"--n", "2", "--help=x"}, []string{"--n", "2", "--help=x"}, nil},
 	}
 	for _, c := range cases {
 		fs, _ := testFlagSet()
-		out, strays := walkArgs(fs, c.args)
-		if !reflect.DeepEqual(out, c.out) || !reflect.DeepEqual(strays, c.strays) {
-			t.Errorf("%q: got %q %+v; want %q %+v", c.args, out, strays, c.out, c.strays)
+		out, strays, bad := walkArgs(fs, c.args)
+		if !reflect.DeepEqual(out, c.out) || !reflect.DeepEqual(strays, c.strays) || bad != nil {
+			t.Errorf("%q: got %q %+v %+v; want %q %+v", c.args, out, strays, bad, c.out, c.strays)
+		}
+	}
+	// An undefined or malformed flag ends the walk; what came before is
+	// parsed (a -h or a flag error there comes first, as in the flag package).
+	for _, c := range []struct {
+		args []string
+		out  []string
+		bad  badFlag
+	}{
+		{[]string{"--z", "false"}, []string{}, badFlag{1, "--z", false, ""}},
+		{[]string{"--n", "1", "x", "-sk_T0k", "--b"}, []string{"--n", "1"}, badFlag{4, "-sk_T0k", false, ""}},
+		{[]string{"--b", "--z=1"}, []string{"--b"}, badFlag{2, "--z=1", false, "--b"}},
+		{[]string{"-h", "--z"}, []string{"-h"}, badFlag{2, "--z", false, ""}},
+		{[]string{"---q", "--n", "1"}, []string{}, badFlag{1, "---q", true, ""}},
+		{[]string{"--s", "v", "-=x"}, []string{"--s", "v"}, badFlag{3, "-=x", true, "--s and its value"}},
+	} {
+		fs, _ := testFlagSet()
+		out, _, bad := walkArgs(fs, c.args)
+		if !reflect.DeepEqual(out, c.out) || bad == nil || *bad != c.bad {
+			t.Errorf("%q: got %q %+v; want %q %+v", c.args, out, bad, c.out, c.bad)
 		}
 	}
 }
@@ -376,6 +403,9 @@ func TestParseArgsMatchesFlagPackage(t *testing.T) {
 	walked := func(args []string) result {
 		fs, state := testFlagSet()
 		strays, err := parseArgs(fs, args)
+		if errors.As(err, new(badFlag)) {
+			return result{state(), "bad flag", len(strays)}
+		}
 		return result{state(), fmt.Sprint(err), len(strays)}
 	}
 	full := []string{"--b", "-c", "--b=false", "--s", "--n", "--n=3", "x", "", "-", "--", "true", "--z", "---q", "-h", "7"}
@@ -390,7 +420,7 @@ func TestParseArgsMatchesFlagPackage(t *testing.T) {
 		// The flag package read "--" as the end of the flags only when it
 		// is last; the walk sets that one aside as a stray, and only that.
 		if got.strays == 1 && args[len(args)-1] == "--" {
-			_, last := walkArgs(testFlagSetOnly(), args)
+			_, last, _ := walkArgs(testFlagSetOnly(), args)
 			if last[0].pos == len(args) {
 				got.strays = 0
 			}
@@ -411,6 +441,9 @@ func TestParseArgsMatchesFlagPackage(t *testing.T) {
 			rest, drops = fs.Args()[1:], drops+1
 		}
 		want := result{state(), fmt.Sprint(err), drops}
+		if err != nil && (strings.Contains(err.Error(), "not defined") || strings.Contains(err.Error(), "bad flag syntax")) {
+			want.err = "bad flag" // refused by the walk itself, without quoting the argument
+		}
 		got := walked(args)
 		if err != nil {
 			got.strays, want.strays = 0, 0 // the walk counts strays past the error too
@@ -489,6 +522,55 @@ func TestStrayString(t *testing.T) {
 	} {
 		if got := s.String(); got != want {
 			t.Errorf("%+v: %q, want %q", s, got, want)
+		}
+	}
+}
+
+// An undefined or malformed flag refuses the start (exit 2, as the flag
+// package does), before --version, and names the argument only when it
+// has the shape of a mistyped flag; -h and -help still print the usage.
+func TestBadFlagRefused(t *testing.T) {
+	for _, c := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"--max-row", "5"}, `Refusing to start: argument 1 ("--max-row") is not a flag arc-mcp knows; -h lists them`},
+		{[]string{"--max-rows", "5", "-max-row=5"}, `Refusing to start: argument 3 ("-max-row=…"; after --max-rows and its value) is not a flag arc-mcp knows`},
+		{[]string{"stray", "--bogus", "--max-rows", "abc"}, `Refusing to start: argument 2 ("--bogus") is not a flag arc-mcp knows`},
+		{[]string{"-sk_Abc-123_xyz"}, "Refusing to start: argument 1 (not shown: 15 characters) is not a flag arc-mcp knows"},
+		{[]string{"--Bogus"}, "Refusing to start: argument 1 (not shown: 7 characters) is not a flag arc-mcp knows"},
+		{[]string{"---max-rows", "5"}, "Refusing to start: argument 1 (not shown: 11 characters) is not a valid flag"},
+		{[]string{"--version", "--bogus"}, `Refusing to start: argument 2 ("--bogus"; after --version) is not a flag arc-mcp knows`},
+		{[]string{"--bogus", "--version"}, `Refusing to start: argument 1 ("--bogus") is not a flag arc-mcp knows`},
+	} {
+		code, stdout, stderr := runArcMCP(t, c.args...)
+		first, _, _ := strings.Cut(stderr, "\n")
+		if code != 2 || stdout != "" || !strings.HasPrefix(first, c.want) || strings.Contains(stderr, "Usage of") {
+			t.Errorf("%q: exit %d, stdout %q, first stderr line %q; want exit 2 and a line starting %q, no usage\nstderr:\n%s", c.args, code, stdout, first, c.want, stderr)
+		}
+	}
+	for _, args := range [][]string{{"-h"}, {"--help"}, {"stray", "-help"}, {"--max-rows", "7", "-h", "--bogus"}} {
+		code, _, stderr := runArcMCP(t, args...)
+		if code != 0 || !strings.Contains(stderr, "Usage of") || !strings.Contains(stderr, "-max-rows") {
+			t.Errorf("%q: exit %d; want the usage and exit 0\nstderr:\n%s", args, code, stderr)
+		}
+	}
+}
+
+func TestBadFlagError(t *testing.T) {
+	long := "-" + strings.Repeat("a", 32) // one past the shape's length
+	for b, want := range map[badFlag]string{
+		{1, "--max-row", false, ""}:    `argument 1 ("--max-row") is not a flag arc-mcp knows; -h lists them`,
+		{2, "-x=secret", false, "--b"}: `argument 2 ("-x=…"; after --b) is not a flag arc-mcp knows; -h lists them`,
+		{3, "-AbC", false, ""}:         "argument 3 (not shown: 4 characters) is not a flag arc-mcp knows; -h lists them",
+		{4, "-a_b", false, ""}:         "argument 4 (not shown: 4 characters) is not a flag arc-mcp knows; -h lists them",
+		{5, long, false, ""}:           "argument 5 (not shown: 33 characters) is not a flag arc-mcp knows; -h lists them",
+		{6, "-" + long[2:], false, ""}: `argument 6 ("-` + long[2:] + `") is not a flag arc-mcp knows; -h lists them`,
+		{7, "---x", true, ""}:          "argument 7 (not shown: 4 characters) is not a valid flag: a flag starts with one or two hyphens and a name",
+		{8, "--\u2014x", false, ""}:    "argument 8 (not shown: 4 characters) is not a flag arc-mcp knows; -h lists them",
+	} {
+		if got := b.Error(); got != want {
+			t.Errorf("%+v: %q, want %q", b, got, want)
 		}
 	}
 }

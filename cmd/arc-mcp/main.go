@@ -67,7 +67,13 @@ func main() {
 	}
 	// Every flag applies wherever it sits, past any argument that is not
 	// one (args.go): the flag package alone would stop there and drop the rest.
+	// An undefined or malformed flag is refused first, as the flag package
+	// refuses one, without quoting what could be a token.
 	strays, err := parseArgs(flag.CommandLine, os.Args[1:])
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Refusing to start: %v\n", err)
+		os.Exit(2)
+	}
 
 	if *version {
 		fmt.Println(Version)
@@ -76,10 +82,7 @@ func main() {
 	// Before anything else is checked: a stray that may be a misread
 	// boolean value or a mistyped flag, or any stray in oauth, is refused;
 	// others are named.
-	var warnings []string
-	if err == nil {
-		warnings, err = checkStrays(flag.CommandLine, strays, *transport, *authMode)
-	}
+	warnings, err := checkStrays(flag.CommandLine, strays, *transport, *authMode)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Refusing to start: %v\n", err)
 		os.Exit(2)
