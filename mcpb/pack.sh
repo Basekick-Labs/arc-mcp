@@ -93,6 +93,13 @@ loose=$(jq -r '. as $root | [.server.mcp_config | .. | strings | scan("\\$\\{use
 # A sensitive value goes in env only, never on the command line (ps).
 onargs=$(jq -r '. as $root | [.server.mcp_config | .command, (.args // [])[], (.platform_overrides // {} | .[] | .command // empty, (.args // [])[])] | map(scan("\\$\\{user_config\\.([A-Za-z0-9_]+)\\}") | .[0]) | unique | map(select($root.user_config[.].sensitive == true)) | join(" ")' "$m")
 [ -z "$onargs" ] || die "sensitive user_config on the command line: $onargs"
+# --extension must reach arc-mcp itself on every platform, with its marker in
+# env: in the darwin launcher's exec clause (an argument after the -c string
+# would land in $1 and be dropped), and in every override that sets args.
+jq -e '.server.mcp_config as $c | ($c.env.ARC_MCP_EXTENSION == "1")
+	and ($c.args[1] | contains("exec \"$0\" --extension "))
+	and ([$c.platform_overrides // {} | .[] | .args // null | select(. != null) | any(. == "--extension")] | all)' "$m" >/dev/null ||
+	die "--extension or ARC_MCP_EXTENSION=1 is not where arc-mcp receives it on every platform"
 
 # Reproducible zip: commit mtimes (TZ=UTC: zip stores local time), no extra
 # fields (-X), no directory entries (-D), entries in a fixed order.

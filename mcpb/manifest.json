@@ -24,18 +24,20 @@
       "command": "/bin/sh",
       "args": [
         "-c",
-        "chmod u+x \"$0\" 2>/dev/null; exec \"$0\" --transport stdio --auth-mode static --tools data --insecure=false",
+        "chmod u+x \"$0\" 2>/dev/null; exec \"$0\" --extension --transport stdio --auth-mode static --tools data --insecure=false",
         "${__dirname}/server/arc-mcp"
       ],
       "env": {
         "ARC_URL": "${user_config.arc_url}",
         "ARC_TOKEN": "${user_config.arc_token}",
-        "ARC_TOKEN_FILE": ""
+        "ARC_TOKEN_FILE": "",
+        "ARC_MCP_EXTENSION": "1"
       },
       "platform_overrides": {
         "win32": {
           "command": "${__dirname}${/}server${/}arc-mcp.exe",
           "args": [
+            "--extension",
             "--transport",
             "stdio",
             "--auth-mode",
@@ -80,7 +82,7 @@
     "arc_url": {
       "type": "string",
       "title": "Arc URL",
-      "description": "Your Arc, for example http://localhost:8000 or https://arc.example.com. A remote Arc must use https.",
+      "description": "Your Arc, for example http://localhost:8000 or https://arc.example.com. Plain http works only for localhost or a loopback address (127.0.0.1, [::1]); any other Arc must use https.",
       "default": "http://localhost:8000",
       "required": false
     },
