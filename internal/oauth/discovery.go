@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 )
 
 // discoveryURLs are the metadata documents that may describe issuer, in the
@@ -35,11 +36,21 @@ func discoveryURLs(issuer string) ([]string, error) {
 	}, nil
 }
 
+// candidateTimeout bounds one metadata candidate within the fetch budget,
+// so a front end that hangs on one well-known path leaves time for the
+// next.
+const candidateTimeout = 4 * time.Second
+
 // discover finds the issuer's jwks_uri: the first metadata document that
 // answers 200 with "issuer" equal to issuer, exactly (RFC 8414 §3.3; a
-// document for another issuer is never used), and a jwks_uri that passes
-// the same check as a configured JWKS URL, and is https when the issuer
-// is (no downgrade to a plaintext loopback URL). Errors have a fixed cause.
+// document for another issuer is never used), and a jwks_uri. The jwks_uri
+// must pass the same check as a configured JWKS URL, and be https when the
+// issuer is (no downgrade to a plaintext loopback URL); a document that
+// names the issuer without one (it is optional in RFC 8414) passes to the
+// next candidate. Errors have a fixed cause; with no usable document, the
+// error says why: a document named another issuer, or the last fetch that
+// failed for a reason other than 404 (an untrusted certificate, a refused
+// connection, a timeout).
 func discover(ctx context.Context, client *http.Client, issuer string) (string, error) {
 	candidates, err := discoveryURLs(issuer)
 	if err != nil {
@@ -47,11 +58,18 @@ func discover(ctx context.Context, client *http.Client, issuer string) (string, 
 	}
 	iu, _ := url.Parse(issuer)
 	httpsIssuer := iu.Scheme == "https"
+	var lastErr fetchError
+	otherIssuer, noJWKS := false, false
 	for _, u := range candidates {
-		body, err := fetchBody(ctx, client, u, "application/json")
+		cctx, cancel := context.WithTimeout(ctx, candidateTimeout)
+		body, err := fetchBody(cctx, client, u, "application/json")
+		cancel()
 		if err != nil {
 			if ctx.Err() != nil {
 				return "", fetchError("timed out")
+			}
+			if fe, ok := err.(fetchError); ok && fe != fetchError("HTTP status 404") {
+				lastErr = fe
 			}
 			continue
 		}
@@ -59,13 +77,27 @@ func discover(ctx context.Context, client *http.Client, issuer string) (string, 
 			Issuer  *string `json:"issuer"`
 			JWKSURI *string `json:"jwks_uri"`
 		}
-		if json.Unmarshal(body, &md) != nil || md.Issuer == nil || *md.Issuer != issuer {
+		switch {
+		case json.Unmarshal(body, &md) != nil || md.Issuer == nil:
 			continue
-		}
-		if md.JWKSURI == nil || checkJWKSURL(*md.JWKSURI) != nil || (httpsIssuer && !isHTTPS(*md.JWKSURI)) {
+		case *md.Issuer != issuer:
+			otherIssuer = true
+			continue
+		case md.JWKSURI == nil:
+			noJWKS = true
+			continue
+		case checkJWKSURL(*md.JWKSURI) != nil || (httpsIssuer && !isHTTPS(*md.JWKSURI)):
 			return "", fetchError("the issuer's metadata has no usable jwks_uri")
 		}
 		return *md.JWKSURI, nil
+	}
+	switch {
+	case noJWKS:
+		return "", fetchError("the issuer's metadata has no jwks_uri")
+	case otherIssuer:
+		return "", fetchError("no metadata document names this issuer (one names another: check --oauth-issuer, a trailing slash counts)")
+	case lastErr != "":
+		return "", fetchError("no metadata document answered (last: " + string(lastErr) + ")")
 	}
 	return "", fetchError("no metadata document names this issuer")
 }

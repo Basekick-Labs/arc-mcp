@@ -3,6 +3,7 @@ package oauth
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -334,5 +335,82 @@ func TestDiscoveryDowngradeAndMove(t *testing.T) {
 	_ = vc.Refresh(context.Background())
 	if vc.keys.url != srv.URL+"/gone" {
 		t.Fatalf("configured JWKS URL forgotten: %q", vc.keys.url)
+	}
+}
+
+// With no usable document, the error says why; a document naming the
+// issuer without a jwks_uri passes to the next candidate.
+func TestDiscoveryErrors(t *testing.T) {
+	const jwks = `{"issuer":"ISS","jwks_uri":"ISS/certs"}`
+	cases := []struct {
+		name    string
+		answers map[string]func(w http.ResponseWriter, iss string)
+		want    string
+	}{
+		{"server errors", map[string]func(http.ResponseWriter, string){
+			"/.well-known/oauth-authorization-server/r": func(w http.ResponseWriter, _ string) { w.WriteHeader(500) },
+		}, "no metadata document answered (last: HTTP status 500)"},
+		{"another issuer", map[string]func(http.ResponseWriter, string){
+			"/r/.well-known/openid-configuration": func(w http.ResponseWriter, iss string) {
+				_, _ = io.WriteString(w, `{"issuer":"`+iss+`/","jwks_uri":"`+iss+`/certs"}`)
+			},
+		}, "one names another"},
+		{"no jwks_uri anywhere", map[string]func(http.ResponseWriter, string){
+			"/.well-known/oauth-authorization-server/r": func(w http.ResponseWriter, iss string) {
+				_, _ = io.WriteString(w, `{"issuer":"`+iss+`"}`)
+			},
+		}, "has no jwks_uri"},
+		{"jwks_uri in the second document", map[string]func(http.ResponseWriter, string){
+			"/.well-known/oauth-authorization-server/r": func(w http.ResponseWriter, iss string) {
+				_, _ = io.WriteString(w, `{"issuer":"`+iss+`"}`)
+			},
+			"/r/.well-known/openid-configuration": func(w http.ResponseWriter, iss string) {
+				_, _ = io.WriteString(w, strings.ReplaceAll(jwks, "ISS", iss))
+			},
+		}, ""},
+	}
+	for _, c := range cases {
+		var iss string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if f, ok := c.answers[r.URL.Path]; ok {
+				f(w, iss)
+				return
+			}
+			w.WriteHeader(404)
+		}))
+		iss = srv.URL + "/r"
+		got, err := discover(t.Context(), srv.Client(), iss)
+		srv.Close()
+		switch {
+		case c.want == "" && (err != nil || got != iss+"/certs"):
+			t.Errorf("%s: %q %v", c.name, got, err)
+		case c.want != "" && (err == nil || !strings.Contains(err.Error(), c.want)):
+			t.Errorf("%s: %v, want %q", c.name, err, c.want)
+		}
+	}
+}
+
+// One candidate that hangs leaves time for the next.
+func TestDiscoveryCandidateDeadline(t *testing.T) {
+	if testing.Short() {
+		t.Skip("waits candidateTimeout")
+	}
+	var iss string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/.well-known/oauth-authorization-server/r":
+			<-r.Context().Done()
+		case "/r/.well-known/openid-configuration":
+			_, _ = io.WriteString(w, `{"issuer":"`+iss+`","jwks_uri":"`+iss+`/certs"}`)
+		default:
+			w.WriteHeader(404)
+		}
+	}))
+	defer srv.Close()
+	iss = srv.URL + "/r"
+	ctx, cancel := context.WithTimeout(t.Context(), fetchTimeout)
+	defer cancel()
+	if got, err := discover(ctx, srv.Client(), iss); err != nil || got != iss+"/certs" {
+		t.Errorf("%q %v", got, err)
 	}
 }
