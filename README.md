@@ -6,11 +6,38 @@ Connect any MCP-compatible assistant (Claude, Cursor, and others) to your Arc in
 
 ## Installation
 
+### Homebrew (macOS and Linux)
+
+```bash
+brew install basekick-labs/tap/arc-mcp
+```
+
+Use the full name as shown. If you already have the `basekick-labs/tap` tap (for Arc or arcli), run `brew update` first so Homebrew sees the arc-mcp formula. Update later with `brew upgrade basekick-labs/tap/arc-mcp`. The binary lands in `$(brew --prefix)/bin`: `/opt/homebrew/bin` on Apple silicon, `/usr/local/bin` on Intel Macs, `/home/linuxbrew/.linuxbrew/bin` on Linux.
+
+### Claude Desktop extension (macOS and Windows)
+
+For Claude Desktop, download `arc-mcp-<version>.mcpb` from the [latest release](https://github.com/basekick-labs/arc-mcp/releases/latest) and open it: see [Claude Desktop](#claude-desktop).
+
+### Release downloads
+
+The [latest release](https://github.com/basekick-labs/arc-mcp/releases/latest) has:
+
+- archives `arc-mcp_<version>_<os>_<arch>.tar.gz`, `<os>` being `linux` or `darwin` (macOS), for amd64 and arm64, and `arc-mcp_<version>_windows_amd64.zip` for Windows. The macOS binaries are not signed with an Apple Developer ID or notarised; on macOS, Homebrew is the simpler route;
+- `.deb` and `.rpm` packages for Linux (amd64, arm64), which install `/usr/bin/arc-mcp`;
+- `arc-mcp-<version>.mcpb`, the Claude Desktop extension;
+- `checksums.txt`, signed with cosign. The release notes show how to verify the signature; then compare the SHA-256 of what you downloaded with its line in `checksums.txt` (`sha256sum`, `shasum -a 256` on macOS, `Get-FileHash` in PowerShell).
+
+`arc-mcp-<version>.tgz` is the Helm chart (`helm/arc-mcp`), not the binary.
+
+### Go
+
 ```bash
 go install github.com/basekick-labs/arc-mcp/cmd/arc-mcp@latest
 ```
 
-Or build from source:
+This builds the latest commit on `main`, not a release, and `arc-mcp --version` prints `dev`.
+
+### From source
 
 ```bash
 git clone https://github.com/basekick-labs/arc-mcp.git
@@ -70,8 +97,11 @@ Boolean variables take `true`/`false` (or `1`/`0`); any other value is refused a
 | `--auth-mode` | HTTP: `static`, `passthrough` or `oauth` | `static` |
 | `--oauth-*` | oauth mode settings (see [the OAuth guide](docs/oauth.md#settings)) | |
 | `--tls-upstream` | HTTP: TLS terminates in front of arc-mcp | `false` |
+| `--insecure` | Allow a token over plaintext HTTP to a non-loopback Arc (it travels in cleartext) | `false` |
+| `--extension` | Set by the Claude Desktop extension's manifest, not for manual use: arc-mcp refuses to start unless the extension's settings arrived in its environment (`ARC_MCP_EXTENSION=1`, a non-empty `ARC_TOKEN`, no unsubstituted `${user_config…}` placeholder, an empty `ARC_TOKEN_FILE`) | `false` |
+| `--version` | Print the version and exit | |
 
-Every flag also has the environment variable in the table above. The inbound HTTP token has no flag, so it never shows in the process list.
+Every flag except `--extension` and `--version` also has the environment variable in the table above. The inbound HTTP token has no flag, so it never shows in the process list.
 
 A boolean flag takes its value with `=` (`--insecure=false`) or as the next argument (`--insecure false`); alone, it is `true`. arc-mcp takes flags only, and every flag applies wherever it sits. Any other argument (a stray word, an empty argument, `-`, `--`) is ignored with a startup warning that gives its position; the warning shows its text only when that is empty, `-`, `--` or a boolean word (`true`, `false`, `1`, ...), so a token pasted by mistake does not reach the logs. A flag arc-mcp does not define, or a malformed one, refuses the start; the message quotes it only when it has the shape of a flag name of at most 28 characters (`--max-row`; a value after `=` is never shown), and otherwise gives its position and length, since a token can start with `-` (Arc tokens have 32 characters or more). A value given to a flag arc-mcp does define is that flag's input, and its check may quote it (`invalid value "abc" for flag -max-rows`, `unknown --transport/ARC_MCP_TRANSPORT "x"`). Since every argument is now read, that includes a value placed after a stray argument, which earlier releases never read. A stray argument refuses the start, instead of a warning:
 
@@ -228,7 +258,7 @@ See [`docker-compose.yml`](docker-compose.yml) and [`.env.example`](.env.example
 
 ## Connecting to LLM Clients
 
-The examples below run arc-mcp locally over **stdio**: the client starts it as a subprocess. For a shared, remote arc-mcp, see [Remote access over HTTP](#remote-access-over-http).
+The examples below run arc-mcp locally over **stdio**: the client starts it as a subprocess. For a shared, remote arc-mcp, see [Remote access over HTTP](#remote-access-over-http). The [Claude Desktop extension](#claude-desktop) needs none of the setup below.
 
 Every example passes the Arc URL and the token **in the environment, not as arguments**: arguments show in the process list, and `ARC_TOKEN_FILE` keeps the token out of the client's config file too. Put a read-only token (see [Token hygiene](#token-hygiene)) in a file only you can read, without it passing through your shell history:
 
@@ -238,17 +268,26 @@ mkdir -p ~/.config/arc-mcp
 # paste the token, press Enter, then Ctrl-D
 ```
 
-Use absolute paths in the configs below (`/Users/you/...`, not `~`): clients start arc-mcp without a shell, so `~` is not expanded, and desktop apps may not see your shell's `PATH` either. `which arc-mcp` (`where arc-mcp` on Windows) prints the path to put in `command`; `go install` puts it in `$(go env GOPATH)/bin`, usually `~/go/bin`.
+Use absolute paths in the configs below (`/Users/you/...`, not `~`): clients start arc-mcp without a shell, so `~` is not expanded, and desktop apps may not see your shell's `PATH` either. `which arc-mcp` (`where arc-mcp` on Windows, or wherever you extracted the zip) prints the path to put in `command`: Homebrew puts it in `$(brew --prefix)/bin` (see [Homebrew](#homebrew-macos-and-linux)), the `.deb` and `.rpm` packages in `/usr/bin`, and `go install` in `$(go env GOPATH)/bin`, usually `~/go/bin`. The examples write it as `/absolute/path/to/arc-mcp`.
 
 ### Claude Desktop
 
-Add to `~/Library/Application Support/Claude/claude_desktop_config.json` (macOS), `%APPDATA%\Claude\claude_desktop_config.json` (Windows) or `~/.config/Claude/claude_desktop_config.json` (Linux), then restart Claude Desktop. On Windows, `command` ends in `arc-mcp.exe`, and each backslash in a path is written `\\` in JSON:
+**Desktop extension (macOS and Windows).** Download `arc-mcp-<version>.mcpb` from the [latest release](https://github.com/basekick-labs/arc-mcp/releases/latest) and open it with Claude Desktop (double-click it, or install it from Claude Desktop's extension settings). It carries its own arc-mcp binaries, one file for macOS (Apple silicon and Intel) and Windows (x64 build).
+
+- Claude Desktop asks for your **Arc URL** (default `http://localhost:8000`) and an **Arc token**. Use a read-only token (see [Token hygiene](#token-hygiene)). The token field is marked sensitive, and arc-mcp receives the URL and the token in its environment, never on its command line.
+- Plain `http://` works only for exactly `localhost` or a loopback IP (`127.0.0.1`, `[::1]`). Any other Arc, including this machine under another name, needs `https://`: over plain HTTP arc-mcp refuses to send the token and the server fails to start. Over `https://` the certificate must be one your operating system trusts; if it is not, the server starts but every tool call fails with a certificate error. For an Arc that only speaks HTTP, an SSH tunnel (`ssh -L 8000:localhost:8000 arc-host`, then `http://localhost:8000`) keeps the token off the network. The extension has no switch for plaintext HTTP; the manual configuration below with `ARC_MCP_INSECURE=true` has one, and the token then travels in cleartext.
+- If Claude Desktop does not pass the extension's settings to arc-mcp (the token among them), or passes the `ARC_TOKEN_FILE` of the environment it was started from instead of the empty value the extension sets, arc-mcp refuses to start and says why on its standard error, rather than run with an inherited token.
+- The extension serves the data tools only. For the other tool groups or options, use the manual configuration.
+- If a change to the URL or the token in the extension's settings does not take effect, quit and reopen Claude Desktop.
+- If you configured arc-mcp by hand before, remove that `arc` entry from `claude_desktop_config.json`, or Claude Desktop runs two Arc servers.
+
+**Manual configuration** (for options the extension does not offer, or a platform it does not cover). Add to `~/Library/Application Support/Claude/claude_desktop_config.json` (macOS), `%APPDATA%\Claude\claude_desktop_config.json` (Windows) or `~/.config/Claude/claude_desktop_config.json` (Linux), then restart Claude Desktop. On Windows, `command` ends in `arc-mcp.exe`, and each backslash in a path is written `\\` in JSON:
 
 ```json
 {
   "mcpServers": {
     "arc": {
-      "command": "/Users/you/go/bin/arc-mcp",
+      "command": "/absolute/path/to/arc-mcp",
       "env": {
         "ARC_URL": "http://localhost:8000",
         "ARC_TOKEN_FILE": "/Users/you/.config/arc-mcp/token"
@@ -273,14 +312,14 @@ The single quotes keep `${HOME}` unexpanded: Claude Code expands it when it star
 
 ### Cursor
 
-Add to `.cursor/mcp.json` in your project root (or `~/.cursor/mcp.json` for every project). `${userHome}` keeps your home directory out of a file you may commit:
+Add to `.cursor/mcp.json` in your project root (or `~/.cursor/mcp.json` for every project). `${userHome}` keeps your home directory out of a file you may commit; if `which arc-mcp` prints a path under your home (`go install`), write `command` as `${userHome}/...` too:
 
 ```json
 {
   "mcpServers": {
     "arc": {
       "type": "stdio",
-      "command": "${userHome}/go/bin/arc-mcp",
+      "command": "/absolute/path/to/arc-mcp",
       "env": {
         "ARC_URL": "http://localhost:8000",
         "ARC_TOKEN_FILE": "${userHome}/.config/arc-mcp/token"
@@ -298,7 +337,7 @@ Open the MCP config file from Cascade's MCP settings ("Open MCP config file"; `~
 {
   "mcpServers": {
     "arc": {
-      "command": "/Users/you/go/bin/arc-mcp",
+      "command": "/absolute/path/to/arc-mcp",
       "env": {
         "ARC_URL": "http://localhost:8000",
         "ARC_TOKEN_FILE": "/Users/you/.config/arc-mcp/token"
@@ -319,7 +358,7 @@ ChatGPT authenticates custom MCP servers (added under Plugins) with OAuth or not
 arc-mcp speaks standard MCP over stdio. Start it with the Arc URL and token in its environment:
 
 ```bash
-ARC_URL=http://your-arc-host:8000 ARC_TOKEN_FILE=/path/to/token arc-mcp
+ARC_URL=https://your-arc-host:8000 ARC_TOKEN_FILE=/path/to/token arc-mcp
 ```
 
 The server reads JSON-RPC from stdin and writes to stdout. All logs go to stderr.
