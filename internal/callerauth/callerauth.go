@@ -272,7 +272,7 @@ func (v *Verifier) warnOverScoped(caller arc.Caller) {
 		advice := "arc-mcp only reads, so a read token is enough"
 		switch {
 		case v.AdminGroup && admin:
-			advice = "the data tools also query with it: give an admin token only to callers that need arc_storage (in oauth, map one only to those identities), or serve the admin group from a second arc-mcp"
+			advice = "the data tools also query with it: give an admin token only to callers that need arc_storage, or serve the admin group from a second arc-mcp"
 		case v.AdminGroup:
 			advice = "arc-mcp only reads: arc_storage needs admin, every other tool a read token"
 		}
