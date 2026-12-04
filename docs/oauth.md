@@ -83,9 +83,12 @@ reason as `auth=<reason>`, for example `auth=unmapped` or
   - with `--insecure-listen`;
   - with an Arc URL that carries a query string or userinfo;
   - with an `ARC_MCP_OAUTH_*` variable it does not know (a misspelling);
-  - with a leftover command-line argument, as in every mode: give a boolean
-    its value with `=` (`--oauth-untyped-tokens=false`), since
-    `--oauth-untyped-tokens false` would end the flags at `false`;
+  - with a command-line argument that is not a flag or a flag's value
+    (other modes warn, except in the cases the README's CLI flags section
+    lists): an unquoted `--oauth-scopes mcp:read mcp:write`
+    would leave `mcp:write` over and require fewer scopes than meant. Quote
+    a value that holds a space; a boolean takes its value with `=` or as the
+    next argument (`--oauth-untyped-tokens false`);
   - when Arc's authentication is off. If Arc is unreachable at startup,
     arc-mcp only warns, and answers 503 until Arc is back.
 - **TLS and the Arc URL.**
