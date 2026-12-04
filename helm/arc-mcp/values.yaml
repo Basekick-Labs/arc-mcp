@@ -39,7 +39,8 @@ arc:
   # schedulers. admin (compaction, tiering) needs an admin token: in the
   # static mode, no data and http.tokenSecretRef (a second release); in
   # passthrough and oauth each caller's or identity's Arc token decides.
-  # A list: --set 'arc.tools={data,ops}', or one string: 'admin,ops'.
+  # A list: --set 'arc.tools={data,ops}', or one string: tools: "admin,ops"
+  # in a values file (with --set, escape the comma: 'arc.tools=admin\,ops').
   tools:
     - data
 

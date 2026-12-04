@@ -581,3 +581,27 @@ func TestHeaderSpellingReachesArcNormalized(t *testing.T) {
 		t.Errorf("%d %s", resp.StatusCode, b)
 	}
 }
+
+// With the data tools beside the admin group, an admin token is warned about
+// once (the data tools query with it); without them it is not.
+func TestAdminTokenWarnedWhenDataIsServed(t *testing.T) {
+	var buf bytes.Buffer
+	var mu sync.Mutex
+	log.SetOutput(writerFunc(func(p []byte) (int, error) { mu.Lock(); defer mu.Unlock(); return buf.Write(p) }))
+	t.Cleanup(func() { log.SetOutput(io.Discard) })
+	for _, data := range []bool{false, true} {
+		fake := &fakeArc{tokens: map[string]int64{"adm": 1}, perms: map[string][]string{"adm": {"read", "admin"}}}
+		v, srv := setup(t, fake)
+		v.AdminGroup, v.DataGroup = true, data
+		params := `{"name":"arc_storage","arguments":{"view":"compaction_status"}}`
+		callTool(t, srv, "adm", params)
+		callTool(t, srv, "adm", params)
+		mu.Lock()
+		n := strings.Count(buf.String(), "caller arc-token:1 carries admin; the data tools also query with it")
+		buf.Reset()
+		mu.Unlock()
+		if want := map[bool]int{false: 0, true: 1}[data]; n != want {
+			t.Errorf("data %v: %d warnings, want %d", data, n, want)
+		}
+	}
+}

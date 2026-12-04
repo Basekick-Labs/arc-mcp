@@ -126,7 +126,11 @@ reason as `auth=<reason>`, for example `auth=unmapped` or
   - `name` is a label for the access log.
   - `arc_token` should be a read-only Arc token. arc-mcp's read-only checks
     apply whatever the token allows, and a token with write, delete or admin
-    permissions is logged with a warning.
+    permissions is logged with a warning. The exception is the opt-in
+    `admin` tool group (`--tools` with `admin`): its tool, `arc_storage`,
+    needs an admin token, so map one to the identities that use it, and only
+    to them. An admin token is then not warned about, unless the data tools
+    are served too, since they also query with it.
   - The parser is strict. Unknown or repeated members, duplicate subjects and
     trailing content are refused, and the file may be at most 1 MiB.
     `"identities": []` is valid and maps nobody.

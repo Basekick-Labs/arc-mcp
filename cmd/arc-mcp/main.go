@@ -210,6 +210,9 @@ func main() {
 	// caller's token, verified by callerVerifier, and never one of its own.
 	// In oauth the token is the one the caller's identity maps to.
 	client, callerVerifier := newArcClient(plan, groups, *arcURL, *arcToken, *timeout)
+	if plan.callerTokens && groups.Admin && groups.Data {
+		log.Printf("WARNING: --tools serves data and admin together: a caller whose Arc token carries admin also queries with it (each such token is named once, when first verified). %s", adminWithDataAdvice(plan))
+	}
 
 	// oauth: the settings checked, the mapping file loaded and watched
 	// (SIGHUP from here on reloads it), the gate built. No network yet.
@@ -699,6 +702,15 @@ func checkAdminConfig(groups tools.Groups, callerTokens, extension bool, transpo
 	return nil
 }
 
+// adminWithDataAdvice is the startup advice for data and admin together in
+// passthrough or oauth.
+func adminWithDataAdvice(plan authPlan) string {
+	if plan.oauth {
+		return "Map admin tokens only to the identities that need arc_storage, or serve the admin group from a second arc-mcp"
+	}
+	return "Give admin tokens only to the clients that need arc_storage, or serve the admin group from a second arc-mcp"
+}
+
 // checkAdminToken refuses the admin group when Arc verified the token and it
 // lacks admin: arc_storage could only answer needs_admin. Arc reads admin
 // from the token's own permissions, which verify reports in full (an RBAC
@@ -763,15 +775,16 @@ func checkArcEnforcesAuth(client *arc.Client, healthy bool, mode string) error {
 // newArcClient is the Arc client for plan. In passthrough it sends each
 // caller's token, verified by the returned verifier, and never one of its
 // own; in oauth, the Arc token the caller's identity maps to. The verifier
-// is told whether the admin group is served (an admin token is then not
-// warned about) before any Verify.
+// is told whether the admin and data groups are served (an admin token is
+// warned about only when the data tools would query with it) before any
+// Verify.
 func newArcClient(plan authPlan, groups tools.Groups, arcURL, arcToken string, timeout time.Duration) (*arc.Client, *callerauth.Verifier) {
 	client := arc.NewClient(arcURL, arcToken, timeout)
 	if !plan.callerTokens {
 		return client, nil
 	}
 	v := callerauth.New(client)
-	v.AdminGroup = groups.Admin
+	v.AdminGroup, v.DataGroup = groups.Admin, groups.Data
 	if plan.oauth {
 		client.EnableMappedTokens(v.Forget)
 	} else {

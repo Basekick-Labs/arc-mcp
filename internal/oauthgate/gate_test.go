@@ -88,6 +88,12 @@ func (f *arcFake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write(b)
 		return
 	}
+	if r.URL.Path == "/api/v1/compaction/status" && tok == "arc-bob" {
+		// Arc's refusal for a token without admin.
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = io.WriteString(w, `{"success":false,"error":"Permission denied: admin required"}`)
+		return
+	}
 	if r.URL.Path == "/api/v1/compaction/history" {
 		// One job, named after the token Arc saw, for the cycle asked.
 		b, _ := json.Marshal(map[string]any{"cycle_id": r.URL.Query().Get("cycle_id"), "recent_jobs": []any{map[string]any{"id": "job-of-" + tok}}})
@@ -317,7 +323,9 @@ func TestGateScopes(t *testing.T) {
 // token never does. Each identity's arc_enterprise nodes call and
 // arc_storage compaction_history call carry its own role filter or cycle id
 // to Arc, so a call that went out with the other identity's token shows as
-// that filter next to the wrong token.
+// that filter next to the wrong token. Arc refuses bob's token on
+// compaction_status for lacking admin, and only bob is told to ask the
+// operator.
 func TestEachIdentityReachesArcWithItsOwnToken(t *testing.T) {
 	logs := captureLog(t)
 	r := newGateRig(t)
@@ -366,6 +374,16 @@ func TestEachIdentityReachesArcWithItsOwnToken(t *testing.T) {
 			case res.IsError || !strings.Contains(fmt.Sprint(res.StructuredContent), "node-of-"+users[sub]):
 				errs <- fmt.Sprintf("%s: arc_enterprise nodes answered %v", sub, res.StructuredContent)
 			}
+			// Arc refuses bob's mapped token on compaction_status as lacking
+			// admin: the answer sends the user to the operator's mapping.
+			res, err = cs.CallTool(t.Context(), &mcp.CallToolParams{Name: "arc_storage", Arguments: map[string]any{"view": "compaction_status"}})
+			want := map[string]string{"alice-sub": "state:active", "bob-sub": "this server's operator map them to an admin token"}[sub]
+			switch {
+			case err != nil:
+				errs <- err.Error()
+			case res.IsError || !strings.Contains(fmt.Sprint(res.StructuredContent), want):
+				errs <- fmt.Sprintf("%s: arc_storage compaction_status answered %v", sub, res.StructuredContent)
+			}
 			cycle := map[string]int{"alice-sub": 1, "bob-sub": 2}[sub]
 			res, err = cs.CallTool(t.Context(), &mcp.CallToolParams{Name: "arc_storage", Arguments: map[string]any{"view": "compaction_history", "cycle_id": cycle}})
 			switch {
@@ -377,7 +395,6 @@ func TestEachIdentityReachesArcWithItsOwnToken(t *testing.T) {
 			for _, ops := range []*mcp.CallToolParams{
 				{Name: "arc_health"}, {Name: "arc_metrics", Arguments: map[string]any{"family": "memory"}},
 				{Name: "arc_enterprise", Arguments: map[string]any{"view": "capabilities"}},
-				{Name: "arc_storage", Arguments: map[string]any{"view": "compaction_status"}},
 			} {
 				res, err := cs.CallTool(t.Context(), ops)
 				switch {

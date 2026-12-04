@@ -72,8 +72,8 @@ func TestNewArcClientAdminGroup(t *testing.T) {
 			switch {
 			case mode == "static" && v != nil:
 				t.Errorf("static %s: a caller verifier", g)
-			case mode != "static" && (v == nil || v.AdminGroup != g.Admin || !client.Passthrough()):
-				t.Errorf("%s %s: verifier %v, passthrough %v", mode, g, v, client.Passthrough())
+			case mode != "static" && (v == nil || v.AdminGroup != g.Admin || v.DataGroup != g.Data || !client.Passthrough() || client.MappedTokens() != (mode == "oauth")):
+				t.Errorf("%s %s: verifier %v, passthrough %v, mapped %v", mode, g, v, client.Passthrough(), client.MappedTokens())
 			}
 		}
 	}
@@ -99,8 +99,8 @@ func TestAdminStartupInOtherModes(t *testing.T) {
 		notInErr  string
 		wantInLog string
 	}{
-		{"passthrough, data and admin", nil, overHTTP("--auth-mode", "passthrough", "--tls-cert", "/nonexistent/c", "--tls-key", "/nonexistent/k"), "/nonexistent/", "--tools admin", ""},
-		{"oauth, data and admin", nil, overHTTP("--auth-mode", "oauth"), "oauth", "--tools admin", ""},
+		{"passthrough, data and admin", nil, overHTTP("--auth-mode", "passthrough", "--tls-cert", "/nonexistent/c", "--tls-key", "/nonexistent/k"), "/nonexistent/", "--tools admin", "serves data and admin together: a caller whose Arc token carries admin also queries with it (each such token is named once, when first verified). Give admin tokens only"},
+		{"oauth, data and admin", nil, overHTTP("--auth-mode", "oauth"), "oauth", "--tools admin", "serves data and admin together: a caller whose Arc token carries admin also queries with it (each such token is named once, when first verified). Map admin tokens only"},
 		{"extension manifest args, ARC_MCP_TOOLS=admin,data inherited", extEnv, []string{"--extension", "--transport", "stdio", "--auth-mode", "static", "--tools", "data", "--insecure=false"}, "", "", "Tool groups: data\n"},
 		{"extension by hand, data and admin", extEnv, []string{"--extension", "--transport", "stdio", "--auth-mode", "static", "--tools", "data,admin", "--insecure=false"}, "without --extension", "passthrough", ""},
 	} {

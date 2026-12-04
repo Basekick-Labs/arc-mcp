@@ -182,6 +182,7 @@ ARC_URL=https://arc.example.com arc-mcp --transport http --listen 0.0.0.0:8080 -
 - Only providers that issue JWT access tokens are supported (no token introspection). Each identity maps to one Arc token.
 - The same refusals as passthrough apply (stdio, an Arc token of arc-mcp's own, the shared HTTP token, `--insecure-listen`, Arc with authentication off), and the same TLS rule.
 - Browser-based clients are not supported.
+- With the opt-in `admin` group, an identity mapped to an admin token can use `arc_storage` (see [Admin tool](#admin-tool-opt-in)); map admin tokens only to the identities that need it.
 - **Helm:** `--set auth.mode=oauth` with `oauth.issuer`, `oauth.resource` and `oauth.mappingSecretRef.name` (a Secret holding the mapping file), and TLS as for passthrough.
 
 The [OAuth guide](docs/oauth.md) covers the settings, the mapping file, revocation, deployment behind a proxy, Kubernetes, and a Keycloak walk-through.
@@ -512,7 +513,8 @@ cluster loses its Raft and replication detail too.
 `arc_storage` reads Arc's storage maintenance: compaction (Arc OSS, on by
 default), tiered storage and the cluster's file manifest (Enterprise). Arc
 serves these routes only to a token with the `admin` permission, so the group is
-named for the token: turn it on with `--tools=admin` in a server of its own.
+named for the token: turn it on with `--tools=admin`, in the static mode in a
+server of its own.
 Each call is one GET to a fixed route.
 
 | `view` | Arc route | What it holds |
@@ -544,16 +546,11 @@ the walk began): the walk is over only when `next_cursor` is absent and
 `cluster_files`' cursor is then the last path kept), and every string from Arc
 is capped at 500 characters.
 
-Because the token is an admin token, arc-mcp refuses at startup, with exit 2:
+In the static mode the token is arc-mcp's own admin token, so arc-mcp refuses
+at startup, with exit 2:
 
-- `admin` with `data` in the static mode: the data tools would query with the
-  admin token. Run two servers (below), or use `--auth-mode passthrough`, where
-  each caller's own token decides, or `--auth-mode oauth`, where the Arc token
-  your mapping file gives each identity decides: an identity mapped to an admin
-  token can use `arc_storage`, and queries with that token too when `data` is
-  on, so map admin tokens only to the identities that need them. An identity
-  mapped to a token without admin gets `needs_admin`, which tells the user to
-  ask the operator;
+- `admin` with `data`: the data tools would query with the admin token. Run
+  two servers (below), or use passthrough or oauth;
 - `admin` over HTTP in the static mode without `ARC_MCP_HTTP_TOKEN_FILE` (or
   `ARC_MCP_HTTP_TOKEN`), even on loopback, and with `--insecure-listen`;
 - a token Arc verifies without `admin`. When Arc is unreachable or its
@@ -568,6 +565,17 @@ ARC_TOKEN_FILE=/run/secrets/arc-admin arc-mcp --tools=admin,enterprise,ops
 
 In Helm or Compose, run the admin server as a second release or service with
 its own token.
+
+In passthrough and oauth arc-mcp has no Arc token of its own, so none of these
+refusals applies: each caller's own token decides in passthrough, and in oauth
+the Arc token your mapping file gives each identity. A caller with an admin
+token can use `arc_storage`; with `data` in the same server, its queries run
+with that admin token too. arc-mcp then logs a warning at startup and names
+each admin token once, when it is first verified: give admin tokens (in oauth,
+map them) only to the callers that need `arc_storage`, or serve the admin group
+from a second arc-mcp. A caller whose token lacks admin gets `needs_admin`; in
+oauth the answer tells the user to ask the operator, since only the mapping can
+change it.
 
 ## Safety
 
