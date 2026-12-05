@@ -232,6 +232,9 @@ func Scoped(err error) bool {
 func (c *Client) UserMessage(err error) string {
 	var ae *Error
 	if c != nil && c.passthrough != nil && errors.As(err, &ae) && ae != nil && ae.Kind == KindAuth {
+		if c.passthrough.mapped {
+			return "Arc rejected the Arc token this server maps the user's sign-in to. Signing in again will not help: ask the user to have this server's operator check its mapping."
+		}
 		return "Arc rejected the token your MCP client sent — it is missing, invalid or expired. Ask the user to check the Arc token in their MCP client's configuration."
 	}
 	return UserMessage(err)

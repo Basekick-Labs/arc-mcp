@@ -21,6 +21,7 @@ import (
 	"github.com/basekick-labs/arc-mcp/internal/arc"
 	"github.com/basekick-labs/arc-mcp/internal/callerauth"
 	"github.com/basekick-labs/arc-mcp/internal/httpserve"
+	"github.com/basekick-labs/arc-mcp/internal/loopback"
 	"github.com/basekick-labs/arc-mcp/internal/tools"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -54,16 +55,57 @@ func main() {
 	tlsCert := flag.String("tls-cert", envOrDefault("ARC_MCP_TLS_CERT_FILE", ""), "HTTP transport: TLS certificate file (with --tls-key) to serve HTTPS")
 	tlsKey := flag.String("tls-key", envOrDefault("ARC_MCP_TLS_KEY_FILE", ""), "HTTP transport: TLS key file (with --tls-cert)")
 	maxConcurrent := flag.Int("max-concurrent", envOrDefaultInt("ARC_MCP_MAX_CONCURRENT", defaultMaxConcurrent), "HTTP transport: requests served at once (0 for no limit)")
-	tlsUpstream := flag.Bool("tls-upstream", envBool("ARC_MCP_TLS_UPSTREAM"), "HTTP transport: TLS terminates in front of arc-mcp (a proxy or ingress), so passthrough may listen without --tls-cert")
-	authMode := flag.String("auth-mode", envOrDefault("ARC_MCP_AUTH_MODE", "static"), "HTTP transport: static (arc-mcp's own Arc token, the default) or passthrough (each caller's bearer token is its Arc token)")
+	tlsUpstream := flag.Bool("tls-upstream", envBool("ARC_MCP_TLS_UPSTREAM"), "HTTP transport: TLS terminates in front of arc-mcp (a proxy or ingress), so passthrough or oauth may listen without --tls-cert")
+	authMode := flag.String("auth-mode", envOrDefault("ARC_MCP_AUTH_MODE", "static"), "HTTP transport: static (arc-mcp's own Arc token, the default), passthrough (each caller's bearer token is its Arc token) or oauth (OAuth access tokens, each identity mapped to its Arc token)")
 	allowAnyHost := flag.Bool("allow-any-host", envBool("ARC_MCP_ALLOW_ANY_HOST"), "HTTP transport: accept any Host header on a loopback listener (for a TLS proxy on the same host); turns off DNS-rebinding protection")
 	toolGroups := flag.String("tools", envOrDefault("ARC_MCP_TOOLS", tools.DefaultGroups), "Tool groups to serve, comma-separated: data (the default), ops (Arc health and metrics)")
+	oauthFlags := registerOAuthFlags(flag.CommandLine)
 	version := flag.Bool("version", false, "Print version and exit")
-	flag.Parse()
+	extension := flag.Bool("extension", false, "Set only by the Claude Desktop extension's manifest: refuse to start unless the extension's settings arrived in the environment")
+	if err := hideSecretDefaults(flag.CommandLine); err != nil {
+		panic(err)
+	}
+	// Every flag applies wherever it sits, past any argument that is not
+	// one (args.go): the flag package alone would stop there and drop the rest.
+	// An undefined or malformed flag is refused first, as the flag package
+	// refuses one, without quoting what could be a token.
+	strays, err := parseArgs(flag.CommandLine, os.Args[1:])
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Refusing to start: %v\n", err)
+		os.Exit(2)
+	}
 
 	if *version {
 		fmt.Println(Version)
 		os.Exit(0)
+	}
+	// Before anything else is checked: a stray that may be a misread
+	// boolean value or a mistyped flag, or any stray in oauth, is refused;
+	// others are named.
+	warnings, err := checkStrays(flag.CommandLine, strays, *transport, *authMode)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Refusing to start: %v\n", err)
+		os.Exit(2)
+	}
+	for _, w := range warnings {
+		log.Print(w)
+	}
+	// Then, before badEnv and before any file or network access:
+	// --extension with a mode or transport its manifest never passes, then
+	// the extension's environment. When Claude Desktop does not pass the
+	// extension's environment (modelcontextprotocol/mcpb#297), arc-mcp
+	// would otherwise fall back to http://localhost:8000 and whatever token
+	// it inherits.
+	if *extension {
+		err := checkExtensionMode(*authMode, *transport)
+		if err == nil {
+			err = checkExtensionEnv(os.LookupEnv)
+		}
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Refusing to start: %v\n", err)
+			os.Exit(2)
+		}
+		log.Print("Claude Desktop extension: settings received")
 	}
 	if badEnv != nil {
 		fmt.Fprintf(os.Stderr, "Refusing to start: %v\n", badEnv)
@@ -84,28 +126,37 @@ func main() {
 		os.Exit(2)
 	}
 	if *transport == "stdio" {
+		// --auth-mode is not in this list: over stdio it still decides
+		// (passthrough is refused just below), and the desktop extension
+		// passes --auth-mode static to override an inherited
+		// ARC_MCP_AUTH_MODE, so "ignored" would be false.
 		flag.Visit(func(f *flag.Flag) {
 			switch f.Name {
-			case "listen", "insecure-listen", "tls-cert", "tls-key", "tls-upstream", "max-concurrent", "allow-any-host", "auth-mode":
+			case "listen", "insecure-listen", "tls-cert", "tls-key", "tls-upstream", "max-concurrent", "allow-any-host":
 				log.Printf("--%s applies to --transport http only; ignored over stdio", f.Name)
 			}
 		})
 	}
-	switch *authMode {
-	case "static", "passthrough":
-	default:
-		fmt.Fprintf(os.Stderr, "Refusing to start: unknown --auth-mode/ARC_MCP_AUTH_MODE %q; use static or passthrough\n", *authMode)
+	plan, ok := planFor(*authMode)
+	if !ok {
+		fmt.Fprintf(os.Stderr, "Refusing to start: unknown --auth-mode/ARC_MCP_AUTH_MODE %q; use static, passthrough or oauth\n", *authMode)
 		os.Exit(2)
 	}
-	passthrough := *authMode == "passthrough"
-	if passthrough {
-		if err := checkPassthrough(*transport, *arcToken, *arcURL, *insecureListen); err != nil {
-			fmt.Fprintf(os.Stderr, "Refusing to start: %v\n", err)
-			os.Exit(2)
-		}
+	switch *authMode {
+	case "passthrough":
+		err = checkPassthrough(*transport, *arcToken, *arcURL, *insecureListen)
+	case "oauth":
+		err = checkOAuthMode(*transport, *arcToken, *arcURL, *insecureListen)
+	}
+	if err == nil && !plan.oauth {
+		err = checkOAuthUnset(flag.CommandLine, *authMode, *extension)
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Refusing to start: %v\n", err)
+		os.Exit(2)
 	}
 	var httpToken string
-	if *transport == "http" && !passthrough {
+	if *transport == "http" && plan.sharedHTTPToken {
 		t, err := resolveHTTPToken()
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Refusing to start: %v\n", err)
@@ -139,8 +190,8 @@ func main() {
 	log.SetOutput(os.Stderr)
 
 	// Resolve token: ARC_TOKEN_FILE > ARC_TOKEN > --arc-token flag. In
-	// passthrough there is none (checkPassthrough refused one).
-	if !passthrough {
+	// passthrough and oauth there is none (their checks refused one).
+	if plan.ownArcToken {
 		token, err := resolveToken(*arcToken)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Refusing to start: %v\n", err)
@@ -150,9 +201,9 @@ func main() {
 	}
 
 	// Guard against sending Bearer tokens over cleartext to remote hosts.
-	// In passthrough every request carries a caller's token.
+	// In passthrough and oauth every request carries a caller's token.
 	guardToken := *arcToken
-	if passthrough {
+	if plan.callerTokens {
 		guardToken = "caller"
 	}
 	if err := validateArcURL(*arcURL, guardToken, *insecure); err != nil {
@@ -165,11 +216,22 @@ func main() {
 
 	// Create the Arc client (no network yet). In passthrough it sends each
 	// caller's token, verified by callerVerifier, and never one of its own.
-	client := arc.NewClient(*arcURL, *arcToken, *timeout)
-	var callerVerifier *callerauth.Verifier
-	if passthrough {
-		callerVerifier = callerauth.New(client)
-		client.EnablePassthrough(callerVerifier.Forget)
+	// In oauth the token is the one the caller's identity maps to.
+	client, callerVerifier := newArcClient(plan, *arcURL, *arcToken, *timeout)
+
+	// oauth: the settings checked, the mapping file loaded and watched
+	// (SIGHUP from here on reloads it), the gate built. No network yet.
+	var om *oauthMode
+	if plan.oauth {
+		om, err = setupOAuth(oauthFlags, callerVerifier.Verify)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Refusing to start: %v\n", err)
+			os.Exit(2)
+		}
+		om.watchMapping()
+		for _, line := range om.configLog() {
+			log.Print(line)
+		}
 	}
 
 	// The HTTP listener is opened and checked (address guard, TLS files)
@@ -187,18 +249,12 @@ func main() {
 			AllowAnyHost:   *allowAnyHost,
 			MaxConcurrent:  *maxConcurrent,
 			QueryTimeout:   *timeout,
-			RequireTLS:     passthrough && !*tlsUpstream,
+			RequireTLS:     plan.requireTLS && !*tlsUpstream,
 		}
-		if httpToken != "" {
-			httpOpts.Verify = httpserve.StaticToken(httpToken)
-		}
-		if callerVerifier != nil {
-			httpOpts.Verify = callerVerifier.Verify
-		}
+		setInboundAuth(&httpOpts, plan, om, callerVerifier, httpToken)
 		if os.Getenv("MCPGODEBUG") != "" {
 			log.Print("WARNING: MCPGODEBUG is set: it can turn off the MCP SDK's DNS-rebinding and cross-origin protection")
 		}
-		var err error
 		ln, err = httpserve.Listen(httpOpts)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Refusing to start: %v\n", err)
@@ -219,8 +275,8 @@ func main() {
 	}
 	// Skipped when Arc is unreachable: a second failure would only repeat
 	// the health warning above.
-	if passthrough {
-		if err := checkArcEnforcesAuth(client, healthy); err != nil {
+	if plan.callerTokens {
+		if err := checkArcEnforcesAuth(client, healthy, *authMode); err != nil {
 			fmt.Fprintf(os.Stderr, "Refusing to start: %v\n", err)
 			os.Exit(2)
 		}
@@ -238,19 +294,7 @@ func main() {
 		}
 	}
 
-	// Create MCP server
-	server := mcp.NewServer(&mcp.Implementation{
-		Name:    "arc-mcp",
-		Version: Version,
-	}, &mcp.ServerOptions{
-		Instructions: serverInstructions(*maxRows, groups),
-	})
-
-	// Register tools
-	tools.RegisterAll(server, client, groups, *maxRows, *maxResponseSize)
-	if passthrough {
-		server.AddReceivingMiddleware(callerauth.Middleware)
-	}
+	server := newMCPServer(plan, client, groups, *maxRows, *maxResponseSize)
 
 	if ln != nil {
 		scheme := "http"
@@ -259,7 +303,13 @@ func main() {
 		}
 		auth := "no inbound token"
 		switch {
-		case passthrough:
+		case plan.oauth:
+			auth = fmt.Sprintf("oauth: access tokens from %s for %s, %d identities mapped", om.issuer, om.resource, om.store.Len())
+			go om.loadKeys()
+			for _, line := range om.warnings(ln.Addr(), *allowAnyHost) {
+				log.Print(line)
+			}
+		case plan.verifyCallerHeader:
 			auth = "passthrough: each caller's bearer token is its Arc token"
 		case httpToken != "":
 			auth = "bearer token required"
@@ -309,7 +359,7 @@ func tokenScopeLog(permissions []string, remote bool) []string {
 }
 
 // validateArcURL rejects configurations that would send a Bearer token over
-// cleartext HTTP to a non-loopback host (see isLoopbackHost for which hosts
+// cleartext HTTP to a non-loopback host (see loopback.Host for which hosts
 // count as loopback). A query string or userinfo in the
 // URL follows the same rule as a token: both are sent on every request and
 // can carry credentials. Passing --insecure (or setting ARC_MCP_INSECURE)
@@ -336,7 +386,7 @@ func validateArcURL(rawURL, token string, insecure bool) error {
 		return nil
 	}
 	host := u.Hostname()
-	if isLoopbackHost(host) {
+	if loopback.Host(host) {
 		return nil
 	}
 	if l := strings.ToLower(strings.TrimSuffix(host, ".")); l == "localhost" || strings.HasSuffix(l, ".localhost") {
@@ -348,23 +398,63 @@ func validateArcURL(rawURL, token string, insecure bool) error {
 	return fmt.Errorf("refusing to send Bearer token over plaintext HTTP to remote host %q — use https:// or pass --insecure", host)
 }
 
-// isLoopbackHost reports whether host may receive credentials over plaintext
-// HTTP. host is a URL's Hostname(), so IPv6 comes without brackets. Only
-// exactly "localhost" and loopback IP literals (127.0.0.0/8, ::1 and their
-// IPv4-mapped forms) count: they are the hosts net/http's
-// ProxyFromEnvironment never sends to HTTP_PROXY, whatever NO_PROXY says, so
-// the request reaches the host itself. Any other spelling can go through a
-// configured proxy, in cleartext, so it counts as remote: a name under
-// .localhost, "LOCALHOST" or "localhost." (the proxy rule compares the name
-// exactly), 0.0.0.0.
-func isLoopbackHost(host string) bool {
-	if host == "localhost" {
-		return true
+// extensionMarker is set to "1" by the Claude Desktop extension's manifest,
+// next to ARC_URL and ARC_TOKEN, and only there; --extension requires it.
+const extensionMarker = "ARC_MCP_EXTENSION"
+
+// checkExtensionEnv reports whether the environment the Claude Desktop
+// extension's manifest sets (mcpb/manifest.json) reached arc-mcp: the marker,
+// a non-empty ARC_TOKEN, no unsubstituted ${user_config.…} placeholder, and
+// ARC_TOKEN_FILE empty as the manifest pins it. It names variables, never
+// their values.
+func checkExtensionEnv(lookup func(string) (string, bool)) error {
+	arcURL, urlSet := lookup("ARC_URL")
+	token, tokenSet := lookup("ARC_TOKEN")
+	if v, _ := lookup(extensionMarker); v != "1" {
+		// Whether ARC_URL and ARC_TOKEN are there tells the two cases
+		// apart: the whole environment lost (mcpb#297), or only the static
+		// marker. Never their values.
+		return fmt.Errorf("--extension is set but the extension's settings are not in the environment "+
+			"(%s missing; ARC_URL set: %s, ARC_TOKEN set: %s): "+
+			"Claude Desktop did not pass the extension's environment to arc-mcp (modelcontextprotocol/mcpb#297); "+
+			"report it with your Claude Desktop version at https://github.com/basekick-labs/arc-mcp/issues. "+
+			"If you ran the extension's command line by hand, drop --extension. "+
+			"arc-mcp does not fall back to http://localhost:8000 or an inherited token",
+			extensionMarker, yesNo(urlSet), yesNo(tokenSet))
 	}
-	if ip := net.ParseIP(host); ip != nil {
-		return ip.IsLoopback()
+	partial := func(what, hint string) error {
+		return fmt.Errorf("--extension is set but Claude Desktop passed only part of the extension's settings: %s; %s", what, hint)
 	}
-	return false
+	const recheck = "check the Arc URL and token in the extension's settings, then quit and reopen Claude Desktop"
+	// ARC_URL may be absent: a cleared field resolves to "" (mcpb 2.1.2's
+	// resolver), and a host that leaves empty values out of the environment
+	// then gives arc-mcp the ARC_URL of the environment Claude Desktop was
+	// started from, if any, or http://localhost:8000. validateArcURL still
+	// refuses plaintext to a remote host. A lost ARC_URL with the marker
+	// present would leave ARC_TOKEN empty too (both are user_config).
+	if !tokenSet || token == "" {
+		return partial("ARC_TOKEN is empty", recheck)
+	}
+	if strings.Contains(arcURL, "${user_config.") {
+		return partial("ARC_URL holds an unsubstituted ${user_config...} placeholder", recheck)
+	}
+	if strings.Contains(token, "${user_config.") {
+		return partial("ARC_TOKEN holds an unsubstituted ${user_config...} placeholder",
+			recheck+" (a token containing $& also produces this, modelcontextprotocol/mcpb#258)")
+	}
+	if v, _ := lookup("ARC_TOKEN_FILE"); v != "" {
+		return partial("ARC_TOKEN_FILE is set, though the extension pins it empty",
+			"it comes from the environment Claude Desktop was started from (a user environment variable or a login script): "+
+				"remove it there, then quit and reopen Claude Desktop")
+	}
+	return nil
+}
+
+func yesNo(b bool) string {
+	if b {
+		return "yes"
+	}
+	return "no"
 }
 
 func envOrDefault(key, fallback string) string {
@@ -419,7 +509,7 @@ func envDuration(key string, fallback time.Duration) time.Duration {
 // refused: it would otherwise run the endpoint without authentication.
 func resolveHTTPToken() (string, error) {
 	if path := os.Getenv("ARC_MCP_HTTP_TOKEN_FILE"); path != "" {
-		data, err := os.ReadFile(filepath.Clean(path)) //nolint:gosec // #nosec G304 -- path comes from ARC_MCP_HTTP_TOKEN_FILE, set by the operator
+		data, err := os.ReadFile(filepath.Clean(path)) // #nosec G304 G703 -- path comes from ARC_MCP_HTTP_TOKEN_FILE, set by the operator who starts arc-mcp
 		if err != nil {
 			return "", fmt.Errorf("reading ARC_MCP_HTTP_TOKEN_FILE %q: %w", path, err)
 		}
@@ -475,7 +565,7 @@ func envOrDefaultInt(key string, fallback int) int {
 //  3. flagValue — the --arc-token CLI flag (least preferred; visible in ps aux).
 func resolveToken(flagValue string) (string, error) {
 	if path := os.Getenv("ARC_TOKEN_FILE"); path != "" {
-		data, err := os.ReadFile(path) //nolint:gosec // path comes from ARC_TOKEN_FILE env var, not user input
+		data, err := os.ReadFile(path) // #nosec G304 G703 -- path comes from ARC_TOKEN_FILE, set by the operator who starts arc-mcp
 		if err != nil {
 			return "", fmt.Errorf("reading ARC_TOKEN_FILE %q: %w", path, err)
 		}
@@ -570,7 +660,7 @@ func checkPassthrough(transport, arcTokenFlag, arcURL string, insecureListen boo
 // check tokens, where the callers' tokens would decide nothing. When Arc
 // is unreachable it cannot be checked: a warning, and each caller's
 // verification answers 503 until Arc is back.
-func checkArcEnforcesAuth(client *arc.Client, healthy bool) error {
+func checkArcEnforcesAuth(client *arc.Client, healthy bool, mode string) error {
 	if !healthy {
 		log.Print("Warning: Arc is unreachable, so whether it enforces authentication was not checked; callers get 503 until Arc answers")
 		return nil
@@ -579,10 +669,118 @@ func checkArcEnforcesAuth(client *arc.Client, healthy bool) error {
 	defer cancel()
 	switch err := client.ProbeAuthEnforced(ctx); {
 	case errors.Is(err, arc.ErrAuthNotEnforced):
-		return fmt.Errorf("--auth-mode passthrough: Arc does not check tokens (%v), so callers' tokens would decide nothing. Turn on Arc's authentication, or use the static mode", err)
+		return fmt.Errorf("--auth-mode %s: Arc does not check tokens (%v), so callers' tokens would decide nothing. Turn on Arc's authentication, or use the static mode", mode, err)
 	case err != nil:
-		return fmt.Errorf("--auth-mode passthrough: could not confirm that Arc checks tokens: %v", err)
+		return fmt.Errorf("--auth-mode %s: could not confirm that Arc checks tokens: %v", mode, err)
 	}
-	log.Print("Passthrough: Arc enforces authentication; each caller's token is verified with Arc")
+	if mode == "oauth" {
+		log.Print("oauth: Arc enforces authentication; each mapped Arc token is verified with Arc")
+	} else {
+		log.Print("Passthrough: Arc enforces authentication; each caller's token is verified with Arc")
+	}
+	return nil
+}
+
+// newArcClient is the Arc client for plan. In passthrough it sends each
+// caller's token, verified by the returned verifier, and never one of its
+// own; in oauth, the Arc token the caller's identity maps to.
+func newArcClient(plan authPlan, arcURL, arcToken string, timeout time.Duration) (*arc.Client, *callerauth.Verifier) {
+	client := arc.NewClient(arcURL, arcToken, timeout)
+	if !plan.callerTokens {
+		return client, nil
+	}
+	v := callerauth.New(client)
+	if plan.oauth {
+		client.EnableMappedTokens(v.Forget)
+	} else {
+		client.EnablePassthrough(v.Forget)
+	}
+	return client, v
+}
+
+// setInboundAuth sets how the HTTP endpoint authenticates a request.
+func setInboundAuth(o *httpserve.Options, plan authPlan, om *oauthMode, v *callerauth.Verifier, httpToken string) {
+	switch {
+	case plan.oauth:
+		// The caller's header is an access token: it is verified by the
+		// gate and never sent to Arc, so Verify stays nil.
+		o.Gate = om.gate.Wrap
+		o.WellKnown = om.gate.Metadata()
+	case plan.verifyCallerHeader:
+		o.Verify = v.Verify
+	case httpToken != "":
+		o.Verify = httpserve.StaticToken(httpToken)
+	}
+}
+
+// newMCPServer is the MCP server with the tools registered and, in
+// passthrough, the middleware that carries the caller's header to Arc.
+func newMCPServer(plan authPlan, client *arc.Client, groups tools.Groups, maxRows, maxResponseSize int) *mcp.Server {
+	server := mcp.NewServer(&mcp.Implementation{
+		Name:    "arc-mcp",
+		Version: Version,
+	}, &mcp.ServerOptions{
+		Instructions: serverInstructions(maxRows, groups),
+	})
+	tools.RegisterAll(server, client, groups, maxRows, maxResponseSize)
+	if plan.headerMiddleware {
+		server.AddReceivingMiddleware(callerauth.Middleware)
+	}
+	return server
+}
+
+// authPlan is what an auth mode decides at each place main treats the
+// modes differently; planFor is the one table of it.
+type authPlan struct {
+	oauth bool
+	// ownArcToken: arc-mcp's own Arc token is resolved and sent.
+	ownArcToken bool
+	// sharedHTTPToken: the inbound shared token (ARC_MCP_HTTP_TOKEN*) is read.
+	sharedHTTPToken bool
+	// callerTokens: every request to Arc carries a per-caller token from
+	// its context, verified with Arc by callerauth; the plaintext guard
+	// treats it as a credential.
+	callerTokens bool
+	// verifyCallerHeader: the endpoint verifies the inbound bearer token
+	// with Arc, and headerMiddleware carries it to Arc (passthrough only:
+	// in oauth the inbound token is an access token Arc must never see).
+	verifyCallerHeader, headerMiddleware bool
+	// requireTLS: a non-loopback listener needs TLS (or --tls-upstream).
+	requireTLS bool
+}
+
+func planFor(mode string) (authPlan, bool) {
+	switch mode {
+	case "static":
+		return authPlan{ownArcToken: true, sharedHTTPToken: true}, true
+	case "passthrough":
+		return authPlan{callerTokens: true, verifyCallerHeader: true, headerMiddleware: true, requireTLS: true}, true
+	case "oauth":
+		return authPlan{oauth: true, callerTokens: true, requireTLS: true}, true
+	}
+	return authPlan{}, false
+}
+
+// checkOAuthMode is checkPassthrough for the oauth mode: the HTTP
+// transport (stdio carries no access token); no Arc token of arc-mcp's
+// own and no inbound shared token (the access token is the only
+// credential a caller sends, and each identity's Arc token comes from the
+// mapping); no --insecure-listen; an Arc URL without a query string or
+// userinfo, which Arc could take a token from in place of the mapped one.
+// (A stray argument was refused before, by checkStrays.)
+func checkOAuthMode(transport, arcTokenFlag, arcURL string, insecureListen bool) error {
+	switch {
+	case transport != "http":
+		return errors.New("--auth-mode oauth needs --transport http: over stdio there is no access token")
+	case os.Getenv("ARC_TOKEN_FILE") != "" || os.Getenv("ARC_TOKEN") != "" || arcTokenFlag != "":
+		return errors.New("--auth-mode oauth uses the Arc token each identity maps to: unset ARC_TOKEN, ARC_TOKEN_FILE and --arc-token")
+	case os.Getenv("ARC_MCP_HTTP_TOKEN_FILE") != "" || os.Getenv("ARC_MCP_HTTP_TOKEN") != "":
+		return errors.New("--auth-mode oauth authenticates callers with OAuth access tokens: unset ARC_MCP_HTTP_TOKEN and ARC_MCP_HTTP_TOKEN_FILE")
+	case insecureListen:
+		return errors.New("--auth-mode oauth authenticates every request: drop --insecure-listen")
+	}
+	if u, err := url.Parse(arcURL); err == nil && (u.RawQuery != "" || u.User != nil) {
+		return errors.New("--auth-mode oauth: the Arc URL must not carry a query string or userinfo (Arc could read a token from them instead of the mapped one)")
+	}
 	return nil
 }

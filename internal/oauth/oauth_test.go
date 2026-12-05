@@ -713,17 +713,29 @@ func TestCheckClaimsRechecksIssuer(t *testing.T) {
 
 func TestNewChecksConfig(t *testing.T) {
 	ok := Config{Issuer: testIssuer, Audience: testAudience}
-	for _, u := range []string{"https://idp.example/jwks", "http://127.0.0.1:8080/jwks", "http://[::1]/jwks", "http://localhost/jwks"} {
+	for _, u := range []string{"https://idp.example/jwks", "http://127.0.0.1:8080/jwks", "http://[::1]/jwks", "http://localhost/jwks", ""} {
 		c := ok
 		c.JWKSURL = u
 		if _, err := New(c); err != nil {
 			t.Errorf("%s refused: %v", u, err)
 		}
 	}
+	// No JWKS URL: the issuer is fetched from, so it must be fetchable.
+	for _, iss := range []string{"https://idp.example", "https://idp.example/", "http://127.0.0.1:18121/realms/arc", "http://localhost/realms/arc"} {
+		if _, err := New(Config{Issuer: iss, Audience: testAudience}); err != nil {
+			t.Errorf("issuer %s refused: %v", iss, err)
+		}
+	}
 	for _, c := range []Config{
 		{Audience: testAudience, JWKSURL: "https://idp.example/jwks"},
 		{Issuer: testIssuer, JWKSURL: "https://idp.example/jwks"},
-		{Issuer: testIssuer, Audience: testAudience},
+		{Issuer: "http://idp.example/realms/arc", Audience: testAudience},
+		{Issuer: "http://LOCALHOST/realms/arc", Audience: testAudience},
+		{Issuer: "https://idp.example/realms/arc?x=1", Audience: testAudience},
+		{Issuer: "https://idp.example/realms/arc?", Audience: testAudience},
+		{Issuer: "https://idp.example/realms/arc#", Audience: testAudience},
+		{Issuer: "idp.example", Audience: testAudience},
+		{Issuer: testIssuer, Audience: testAudience, JWKSURL: "http://LOCALHOST/jwks"},
 		{Issuer: testIssuer, Audience: testAudience, JWKSURL: "http://203.0.113.5/jwks"},
 		{Issuer: testIssuer, Audience: testAudience, JWKSURL: "http://idp.example/jwks"},
 		{Issuer: testIssuer, Audience: testAudience, JWKSURL: "http://idp.localhost/jwks"},
