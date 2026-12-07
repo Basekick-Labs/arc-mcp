@@ -342,6 +342,12 @@ func TestOAuthScopesGivenOnce(t *testing.T) {
 			t.Errorf("%q: %v, want the repeat refused", kv, err)
 		}
 	}
+	// Given, but naming no scope: refused, with the variable set or not.
+	for _, v := range []string{"", " ", " , "} {
+		if _, err := setup("--oauth-scopes", v); err == nil || !strings.Contains(err.Error(), "--oauth-scopes names no scope") {
+			t.Errorf("--oauth-scopes %q: %v, want refused", v, err)
+		}
+	}
 	om, err := setup("--oauth-scopes", "mcp:read arc")
 	if err != nil || om.scopes != "mcp:read arc" {
 		t.Fatalf("one value: %v, %+v", err, om)
@@ -353,13 +359,20 @@ func TestOAuthScopesGivenOnce(t *testing.T) {
 	if om, err := setup("--oauth-scopes", "arc"); err != nil || om.scopes != "arc" {
 		t.Fatalf("variable and one flag: %v, %+v", err, om)
 	}
+	if _, err := setup("--oauth-scopes="); err == nil || !strings.Contains(err.Error(), "--oauth-scopes names no scope") {
+		t.Fatalf("variable and an empty flag: %v, want refused", err)
+	}
+	t.Setenv(envOAuthScopes, "")
+	if om, err := setup(); err != nil || om.scopes != "none" {
+		t.Fatalf("variable empty, no flag: %v, %+v", err, om)
+	}
 	fs := flag.NewFlagSet("t", flag.ContinueOnError)
 	registerOAuthFlags(fs)
 	if name, _ := flag.UnquoteUsage(fs.Lookup("oauth-scopes")); name != "scopes" {
 		t.Errorf("usage names the value %q, want scopes", name)
 	}
 	// The binary: refused at startup in oauth mode, before the server
-	// starts; outside oauth any oauth flag is refused, as before.
+	// starts; in static and passthrough any oauth flag is refused, as before.
 	listen := append([]string{"--transport", "http", "--listen", "127.0.0.1:0", "--auth-mode", "oauth"}, base...)
 	code, _, stderr := runArcMCP(t, append(listen, "--oauth-scopes", "mcp:read", "--oauth-scopes", "arc")...)
 	if code != 2 || indexOf(stderrLines(stderr), "Refusing to start: --oauth-scopes is given 2 times") < 0 || strings.Contains(stderr, "oauth: issuer") {

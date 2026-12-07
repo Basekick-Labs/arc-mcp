@@ -89,11 +89,12 @@ reason as `auth=<reason>`, for example `auth=unmapped` or
     would leave `mcp:write` over and require fewer scopes than meant. Quote
     a value that holds a space; a boolean takes its value with `=` or as the
     next argument (`--oauth-untyped-tokens false`);
-  - with `--oauth-scopes` given more than once on the command line:
-    `--oauth-scopes mcp:read --oauth-scopes arc` would require only `arc`.
-    Give every scope in one value. (Any other flag given twice keeps its
-    last value, and one `--oauth-scopes` replaces `ARC_MCP_OAUTH_SCOPES`,
-    as every flag replaces its variable.)
+  - with `--oauth-scopes` given more than once on the command line, since
+    `--oauth-scopes mcp:read --oauth-scopes arc` would require only `arc`
+    (give every scope in one value), or given with no scope (`--oauth-scopes=`
+    would require none over a set `ARC_MCP_OAUTH_SCOPES`). Any other flag
+    given twice keeps its last value, and one `--oauth-scopes` replaces
+    `ARC_MCP_OAUTH_SCOPES`, as every flag replaces its variable;
   - when Arc's authentication is off. If Arc is unreachable at startup,
     arc-mcp only warns, and answers 503 until Arc is back.
 - **TLS and the Arc URL.**

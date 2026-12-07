@@ -56,8 +56,8 @@ type scopesFlag struct {
 	given int
 }
 
-// String is nil-safe: the flag package calls it on a zero value to decide
-// whether to print the default.
+// String is nil-safe, as the flag package asks of a Value (it calls String
+// on a zero value of the type to decide whether to print the default).
 func (s *scopesFlag) String() string {
 	if s == nil {
 		return ""
@@ -199,6 +199,11 @@ func setupOAuth(s oauthSettings, arcVerify httpserve.Verifier) (*oauthMode, erro
 	scopes, err := oauthgate.ParseScopes(*s.scopes)
 	if err != nil {
 		return nil, err
+	}
+	// An empty --oauth-scopes (an empty templated value) would replace a
+	// set ARC_MCP_OAUTH_SCOPES and require no scope at all.
+	if len(scopes) == 0 && *s.scopesGiven > 0 {
+		return nil, errors.New("--oauth-scopes names no scope: leave it out, with ARC_MCP_OAUTH_SCOPES unset or empty, to require none")
 	}
 	audience := *s.audience
 	if audience == "" {
