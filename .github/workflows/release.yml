@@ -277,8 +277,9 @@ jobs:
     # release's archive. Nothing needs this job: it runs after the release
     # is public, so a red leg flags the release for a fix and cannot undo it;
     # "Re-run failed jobs" reruns only that leg. A leg rerun after a newer
-    # final release has moved the tap formula fails on the version: expected,
-    # not a fault of this release. The gate is "!= 'true'" so that a missing
+    # final release has moved the tap formula fails at the byte comparison
+    # (brew installed the newer binary): expected, not a fault of this
+    # release. The gate is "!= 'true'" so that a missing
     # gate output runs the smoke rather than skipping it.
     name: Homebrew smoke test (${{ matrix.os }})
     needs: [goreleaser, brew-gate]
