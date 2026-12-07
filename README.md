@@ -385,10 +385,10 @@ They are off by default, so a data-only setup never sees them: turn them on
 with `--tools=data,ops` (or `ARC_MCP_TOOLS=data,ops`), or serve them alone with
 `--tools=ops`. A name that is not a group stops arc-mcp at startup with the list
 of valid ones, and so does a value that names no group (`--tools=`, or only
-commas): `data` could be more than was asked for. For `data`, leave `--tools`
-out and `ARC_MCP_TOOLS` unset or empty. In the Helm chart, set `arc.tools` as a
-list: `--set 'arc.tools={data,ops}'`; a list that names no group fails the
-render.
+commas): `data` could be more than was asked for. For `data`, give
+`--tools=data`, or leave `--tools` out and `ARC_MCP_TOOLS` unset or empty. In
+the Helm chart, set `arc.tools` as a list: `--set 'arc.tools={data,ops}'`; a
+list that names no group (or `null`) fails the render.
 
 ### arc_health
 

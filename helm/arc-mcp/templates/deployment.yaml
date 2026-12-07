@@ -11,16 +11,13 @@ gone; fail with the way forward rather than ignore them.
 {{- end }}
 {{- /* arc.tools, a list or one comma-separated string, must name a tool
        group: arc-mcp refuses a value that names none, since its default,
-       data, can be more than was asked for. Absent (nil: helm upgrade
-       --reuse-values from a chart without it) renders ARC_MCP_TOOLS="",
-       which arc-mcp reads as unset: data. Group names are arc-mcp's to
-       check. */}}
-{{- if not (kindIs "invalid" .Values.arc.tools) }}
+       data, can be more than was asked for. A null or blank arc.tools
+       (tools: left empty in a values file) fails too. Group names are
+       arc-mcp's to check. */}}
 {{- $named := list }}
 {{- range splitList "," (join "," .Values.arc.tools) }}{{ if trim . }}{{ $named = append $named . }}{{ end }}{{ end }}
 {{- if not $named }}
-{{- fail "arc.tools names no tool group: list at least one (the default is [data]), or remove arc.tools for the default." }}
-{{- end }}
+{{- fail "arc.tools names no tool group: list at least one (the default is [data]). With helm upgrade --reuse-values from a chart without arc.tools, use --reset-then-reuse-values." }}
 {{- end }}
 {{- $o := .Values.oauth | default dict }}
 {{- $oauthMappingName := dig "mappingSecretRef" "name" "" $o }}
