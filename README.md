@@ -524,8 +524,9 @@ cluster loses its Raft and replication detail too.
 
 `arc_storage` reads Arc's storage maintenance: compaction (Arc OSS, on by
 default), tiered storage and the cluster's file manifest (Enterprise). Arc
-serves these routes only to a token with the `admin` permission, so the group is
-named for the token: turn it on with `--tools=admin`, in the static mode in a
+serves these routes only to a token with the `admin` permission (tiered storage
+since 26.02.2, compaction since 26.09.3, the file manifest since it appeared in
+26.05.1), so the group is named for the token: turn it on with `--tools=admin`, in the static mode in a
 server of its own.
 Each call is one GET to a fixed route.
 
@@ -538,14 +539,19 @@ Each call is one GET to a fixed route.
 | `tiering_status` | `/api/v1/tiering/status` | The tiering manager and each tier |
 | `tiering_stats` | `/api/v1/tiering/stats` | Per-tier totals and the last migrations |
 | `tiering_files` | `/api/v1/tiering/files` | Files, filtered by `database` and `tier`, at most `limit` (default 100). Arc 26.09.4 and earlier ignore `tier` when `database` is set and cut at the limit first: the answer then says `tier_filter_ignored_by_arc` and `complete: false`, and is not re-filtered |
+| `tiering_policies` | `/api/v1/tiering/policies` | Per-database tiering policies (`hot_only`, `hot_max_age_days`), sorted by database. `database` finds one by name (filtered here, before `limit`); `limit` (default 100, at most 1000) cuts the rest, with no cursor. `hot_max_age_days: null` means the default of the node that applies it, which arc-mcp does not read (Arc reports it per database at `/api/v1/tiering/policies/<database>/effective`). Arc keeps a policy after its database is deleted. A name outside Arc's rule for naming a new database (a letter, then up to 63 letters, digits, `_` or `-`; Arc has not always checked policy names) is withheld, including an edge-sync hub's spoke namespaces that break it (a dot, a space, a leading digit): the row says `database_withheld`, and `database` cannot find it. `data` is arc-mcp's: sorted, filtered, without Arc's `count`, and without an `id` or times Arc did not know |
 | `cluster_files` | `/api/v1/cluster/files` | The cluster's file manifest, one page of `limit` (default 100) per call, `database` filters it. Arc pages it since 26.06.2: an older Arc (26.05.1, 26.06.1) sends the whole manifest and ignores `cursor`, so the answer is its first `limit` files, with no `next_cursor` and `complete: false` when more exist |
 
 `state` is one of `active`, `not_enabled` (compaction off on that node, or
 clustering off), `not_licensed` (including a licence that lapsed after Arc
 started), `not_served` (tiered storage not enabled or not licensed when Arc
-started; a route this Arc does not have) or `needs_admin` (the token lacks
+started, or failed to start; a route this Arc does not have) or `needs_admin` (the token lacks
 admin). Compaction and tiering are the answering node's own; compaction runs on
-the node holding the compactor lease.
+the node holding the compactor lease. The exception is `tiering_policies` on Arc
+27.01.1 and later: once a cluster has adopted its tiering policies
+(`arc_enterprise`'s `cluster` view, if this server serves it, shows
+`cluster_policies.kinds.tiering.seeded: true`, unless `cluster_policies` is in
+`omitted` to fit the response size), every node answers with the cluster-wide ones.
 
 `cluster_files` costs Arc more than it looks: a first page can sort every key of
 the manifest, and a `database` filter reads and sorts all of that database's
