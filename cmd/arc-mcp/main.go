@@ -170,14 +170,12 @@ func main() {
 		*maxResponseSize = minResponseSize
 	}
 
-	// Before anything reaches the network, so a typo is refused at once.
-	groups, blank, err := tools.ParseGroups(*toolGroups)
+	// Before the Arc token, the oauth setup and anything that reaches the
+	// network, so a typo or a value that names no group is refused at once.
+	groups, err := tools.ParseGroups(*toolGroups)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Refusing to start: %v\n", err)
 		os.Exit(2)
-	}
-	if blank {
-		log.Printf("--tools/ARC_MCP_TOOLS names no tool group; using the default, %s", tools.DefaultGroups)
 	}
 	log.Printf("Tool groups: %s", groups)
 
