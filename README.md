@@ -33,7 +33,7 @@ ARC_URL=http://localhost:8000 ARC_TOKEN_FILE=/path/to/token \
 | `ARC_TOKEN` | Arc API token | (none) |
 | `ARC_TOKEN_FILE` | File containing the Arc API token (an empty file is refused) | (none) |
 | `ARC_MCP_MAX_ROWS` | Maximum rows per query | `500` |
-| `ARC_MCP_TOOLS` | Tool groups to serve, comma-separated: `data`, `ops`, `enterprise` (see [Operations tools](#operations-tools-opt-in) and [Enterprise tool](#enterprise-tool-opt-in)) | `data` |
+| `ARC_MCP_TOOLS` | Tool groups to serve, comma-separated: `data`, `ops`, `enterprise`, `admin` (see [Operations tools](#operations-tools-opt-in), [Enterprise tool](#enterprise-tool-opt-in) and [Admin tool](#admin-tool-opt-in)) | `data` |
 | `ARC_MCP_TIMEOUT` | Query timeout (`30s`, `2m`) | `30s` |
 | `ARC_MCP_MAX_RESPONSE_SIZE` | Size limit of an answer, in characters | `50000` |
 | `ARC_MCP_INSECURE` | `true` to allow a token over plaintext HTTP to a non-loopback Arc (loopback is exactly `localhost` or a `127.x.x.x`/`::1` address; a name under `.localhost` is not, since a configured `HTTP_PROXY` applies to it) | `false` |
@@ -60,7 +60,7 @@ Boolean variables take `true`/`false` (or `1`/`0`); any other value is refused a
 | `--max-rows` | Maximum rows per query | `500` |
 | `--timeout` | Query timeout | `30s` |
 | `--max-response-size` | Size limit of an answer, in characters (minimum 4000). Applies to the text and to the structured rows alike, each stopping at a row boundary | `50000` |
-| `--tools` | Tool groups to serve, comma-separated: `data`, `ops`, `enterprise` | `$ARC_MCP_TOOLS` or `data` |
+| `--tools` | Tool groups to serve, comma-separated: `data`, `ops`, `enterprise`, `admin` | `$ARC_MCP_TOOLS` or `data` |
 | `--transport` | `stdio` or `http` | `stdio` |
 | `--listen` | HTTP: address to listen on | `127.0.0.1:8080` |
 | `--insecure-listen` | HTTP: serve a non-loopback address with no inbound token | `false` |
@@ -85,7 +85,9 @@ A flag given twice keeps its last value, except `--oauth-scopes` in oauth mode: 
 
 Use a dedicated, short-lived Arc token with only the `read` permission for
 arc-mcp. Do not share an administrator or write-capable token with an MCP
-client. Prefer `ARC_TOKEN_FILE` (or a secret-mounted `ARC_TOKEN`) so the token
+client. The one exception is a separate server for the `admin` tool group,
+which needs an admin token and serves no data tools (see
+[Admin tool](#admin-tool-opt-in)). Prefer `ARC_TOKEN_FILE` (or a secret-mounted `ARC_TOKEN`) so the token
 does not appear in shell history or process arguments.
 
 Create one with an admin token (`expires_in` is optional):
@@ -104,7 +106,10 @@ At startup, arc-mcp asks Arc's `/api/v1/auth/verify` endpoint for the token's
 permissions and logs them, with one warning naming any of `write`, `delete` or
 `admin`. The check is skipped when Arc is unreachable. It sees only the token's
 own permissions, not RBAC roles, and it does not stop arc-mcp from starting:
-Arc remains responsible for enforcing permissions.
+Arc remains responsible for enforcing permissions. The `admin` group is the
+exception: with it on, a token Arc verifies without `admin` stops arc-mcp
+(exit 2), since its tool could only answer `needs_admin` (an RBAC role never
+grants admin); an admin token is not warned about.
 
 ## Remote access over HTTP
 
@@ -164,7 +169,7 @@ claude mcp add --transport http arc https://arc-mcp.example.com/mcp --header 'Au
 - **Arc must check tokens.** arc-mcp refuses to start when Arc's authentication is off (or when it cannot tell what is answering), since callers' tokens would then decide nothing. When Arc is unreachable at startup it starts anyway, and answers 503 until Arc is back.
 - **Refused combinations:** stdio (no caller token to pass); an Arc token of arc-mcp's own (`ARC_TOKEN`, `ARC_TOKEN_FILE`, `--arc-token`); the shared `ARC_MCP_HTTP_TOKEN` (both are the `Authorization` header); `--insecure-listen`; an Arc URL with a query string or userinfo (Arc could read a token from them instead of the caller's).
 - A missing or invalid token gets 401; when Arc cannot answer the check, 503 with `Retry-After`. A valid token is remembered for up to 60 seconds (never past its expiry), so a token revoked in Arc still passes arc-mcp's check for up to a minute, but every query it sends is refused by Arc at once, and arc-mcp then forgets it.
-- arc-mcp's read-only checks, row cap and size limit apply whatever the caller's token allows: an admin token reads no more than a read token. A token carrying write, delete or admin is logged once with a warning; callers should use read tokens.
+- arc-mcp's read-only checks, row cap and size limit apply whatever the caller's token allows: an admin token reads no more than a read token, except through the opt-in `admin` group, whose tool needs one. A token carrying write, delete or admin is logged once with a warning (with the `admin` group on, an admin token is not, unless `data` is served too); callers should use read tokens (an admin token for `arc_storage`).
 - **Who did what.** The access log names each caller by Arc's token id (`caller=arc-token:42`), and Arc's own audit log, when enabled (an Arc Enterprise feature; reads are recorded only with `audit_log.include_reads`), records the token's name for each query. Arc sees every request coming from arc-mcp's address, so the access log's `peer=` is the only record of the caller's address.
 - **TLS is required** on a non-loopback address: the bearer token is a caller's Arc credential. Use `--tls-cert`/`--tls-key`, or `--tls-upstream` (`ARC_MCP_TLS_UPSTREAM`) when a proxy or ingress terminates TLS in front of arc-mcp. The Arc URL follows the same rule as a static token: `https://`, a loopback address, or `--insecure`.
 - **Helm:** `--set auth.mode=passthrough`, with no `arc.token`, `arc.tokenSecretRef` or `http.tokenSecretRef`; with `http.tlsSecretName` or `http.tlsUpstream=true`; and an `https://` `arc.url` or `arc.insecure=true` (the default `arc.url` is plain HTTP inside the cluster).
@@ -183,6 +188,7 @@ ARC_URL=https://arc.example.com arc-mcp --transport http --listen 0.0.0.0:8080 -
 - Only providers that issue JWT access tokens are supported (no token introspection). Each identity maps to one Arc token.
 - The same refusals as passthrough apply (stdio, an Arc token of arc-mcp's own, the shared HTTP token, `--insecure-listen`, Arc with authentication off), and the same TLS rule.
 - Browser-based clients are not supported.
+- With the opt-in `admin` group, an identity mapped to an admin token can use `arc_storage` (see [Admin tool](#admin-tool-opt-in)); map admin tokens only to the identities that need it.
 - **Helm:** `--set auth.mode=oauth` with `oauth.issuer`, `oauth.resource` and `oauth.mappingSecretRef.name` (a Secret holding the mapping file), and TLS as for passthrough.
 
 The [OAuth guide](docs/oauth.md) covers the settings, the mapping file, revocation, deployment behind a proxy, Kubernetes, and a Keycloak walk-through.
@@ -443,7 +449,8 @@ Both tools describe only the Arc node at the configured URL. In a cluster each
 node answers for itself, so point arc-mcp at the node you want to inspect;
 behind a load balancer or a Kubernetes Service, successive calls may reach
 different nodes. Arc's application logs are not included: reading them needs an
-admin token, and arc-mcp asks for a read-only one.
+admin token, which only the opt-in `admin` group asks for, and it does not read
+them.
 
 ## Enterprise tool (opt-in)
 
@@ -455,6 +462,8 @@ separate argument, ignored with a startup warning, and only `data` is served
 (in oauth mode it refuses the start). Every route it reads accepts any valid
 Arc token, so a read-only token is enough: arc-mcp's own in static mode, each
 caller's in passthrough, and the token each identity maps to in oauth.
+Enterprise areas Arc serves only to an admin token (tiered storage, the
+cluster's file manifest) are in the `admin` group, not here.
 
 | `view` | Arc route | What it holds |
 |---|---|---|
@@ -510,6 +519,75 @@ cluster loses its Raft and replication detail too.
 - "Which Enterprise features does this Arc have?" → `capabilities`
 - "Is the cluster healthy, and which node is the primary writer?" → `cluster`
 - "Which nodes are unhealthy?" → `nodes` with `state` unhealthy
+
+## Admin tool (opt-in)
+
+`arc_storage` reads Arc's storage maintenance: compaction (Arc OSS, on by
+default), tiered storage and the cluster's file manifest (Enterprise). Arc
+serves these routes only to a token with the `admin` permission, so the group is
+named for the token: turn it on with `--tools=admin`, in the static mode in a
+server of its own.
+Each call is one GET to a fixed route.
+
+| `view` | Arc route | What it holds |
+|---|---|---|
+| `compaction_status` | `/api/v1/compaction/status` | Jobs running and done, the hourly and daily schedulers |
+| `compaction_stats` | `/api/v1/compaction/stats` | Totals, the last cycle, the last 10 jobs |
+| `compaction_candidates` | `/api/v1/compaction/candidates` | Partitions waiting for compaction: Arc's `count` as `total`, the first `limit` (default 100). Arc lists storage to answer |
+| `compaction_history` | `/api/v1/compaction/history` | Recent jobs, oldest first (`limit`, default 10, at most 100; Arc 26.09.4 and earlier keep only the last 10); `cycle_id` filters on an Arc that supports it, and an Arc that does not (26.09.4 and earlier) is said so, its unfiltered jobs not shown |
+| `tiering_status` | `/api/v1/tiering/status` | The tiering manager and each tier |
+| `tiering_stats` | `/api/v1/tiering/stats` | Per-tier totals and the last migrations |
+| `tiering_files` | `/api/v1/tiering/files` | Files, filtered by `database` and `tier`, at most `limit` (default 100). Arc 26.09.4 and earlier ignore `tier` when `database` is set and cut at the limit first: the answer then says `tier_filter_ignored_by_arc` and `complete: false`, and is not re-filtered |
+| `cluster_files` | `/api/v1/cluster/files` | The cluster's file manifest, one page of `limit` (default 100) per call, `database` filters it. Arc pages it since 26.06.2: an older Arc (26.05.1, 26.06.1) sends the whole manifest and ignores `cursor`, so the answer is its first `limit` files, with no `next_cursor` and `complete: false` when more exist |
+
+`state` is one of `active`, `not_enabled` (compaction off on that node, or
+clustering off), `not_licensed` (including a licence that lapsed after Arc
+started), `not_served` (tiered storage not enabled or not licensed when Arc
+started; a route this Arc does not have) or `needs_admin` (the token lacks
+admin). Compaction and tiering are the answering node's own; compaction runs on
+the node holding the compactor lease.
+
+`cluster_files` costs Arc more than it looks: a first page can sort every key of
+the manifest, and a `database` filter reads and sorts all of that database's
+files on every page. Walk it with `cursor` set to the previous answer's
+`next_cursor` rather than asking for the first page again (Arc 26.06.2 and
+later). A page can be empty and still carry a `next_cursor` (files removed since
+the walk began): the walk is over only when `next_cursor` is absent and
+`complete` is true. Answers fit
+`--max-response-size` by leaving out whole items (`returned`, `truncated`;
+`cluster_files`' cursor is then the last path kept), and every string from Arc
+is capped at 500 characters.
+
+In the static mode the token is arc-mcp's own admin token, so arc-mcp refuses
+at startup, with exit 2:
+
+- `admin` with `data`: the data tools would query with the admin token. Run
+  two servers (below), or use passthrough or oauth;
+- `admin` over HTTP in the static mode without `ARC_MCP_HTTP_TOKEN_FILE` (or
+  `ARC_MCP_HTTP_TOKEN`), even on loopback, and with `--insecure-listen`;
+- a token Arc verifies without `admin`. When Arc is unreachable or its
+  authentication is off, arc-mcp warns and starts.
+
+```bash
+# Read server: data and status, a read token
+ARC_TOKEN_FILE=/run/secrets/arc-read arc-mcp --tools=data,ops,enterprise
+# Admin server: no data tools, an admin token
+ARC_TOKEN_FILE=/run/secrets/arc-admin arc-mcp --tools=admin,enterprise,ops
+```
+
+In Helm or Compose, run the admin server as a second release or service with
+its own token.
+
+In passthrough and oauth arc-mcp has no Arc token of its own, so none of these
+refusals applies: each caller's own token decides in passthrough, and in oauth
+the Arc token your mapping file gives each identity. A caller with an admin
+token can use `arc_storage`; with `data` in the same server, its queries run
+with that admin token too. arc-mcp then logs a warning at startup and names
+each admin token once, when it is first verified: give admin tokens (in oauth,
+map them) only to the callers that need `arc_storage`, or serve the admin group
+from a second arc-mcp. A caller whose token lacks admin gets `needs_admin`; in
+oauth the answer tells the user to ask the operator, since only the mapping can
+change it.
 
 ## Safety
 

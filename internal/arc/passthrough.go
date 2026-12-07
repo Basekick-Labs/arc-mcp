@@ -67,6 +67,10 @@ func (c *Client) EnableMappedTokens(onRejected func(token string)) {
 // Passthrough reports whether the client is in passthrough mode.
 func (c *Client) Passthrough() bool { return c.passthrough != nil }
 
+// MappedTokens reports whether the client sends the Arc token arc-mcp maps
+// each caller to (the oauth mode), not one the caller sent.
+func (c *Client) MappedTokens() bool { return c.passthrough != nil && c.passthrough.mapped }
+
 // rejectWatcher calls onRejected with the request's token when Arc answers
 // 401.
 type rejectWatcher struct {

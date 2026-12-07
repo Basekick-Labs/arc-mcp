@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -58,7 +59,7 @@ func main() {
 	tlsUpstream := flag.Bool("tls-upstream", envBool("ARC_MCP_TLS_UPSTREAM"), "HTTP transport: TLS terminates in front of arc-mcp (a proxy or ingress), so passthrough or oauth may listen without --tls-cert")
 	authMode := flag.String("auth-mode", envOrDefault("ARC_MCP_AUTH_MODE", "static"), "HTTP transport: static (arc-mcp's own Arc token, the default), passthrough (each caller's bearer token is its Arc token) or oauth (OAuth access tokens, each identity mapped to its Arc token)")
 	allowAnyHost := flag.Bool("allow-any-host", envBool("ARC_MCP_ALLOW_ANY_HOST"), "HTTP transport: accept any Host header on a loopback listener (for a TLS proxy on the same host); turns off DNS-rebinding protection")
-	toolGroups := flag.String("tools", envOrDefault("ARC_MCP_TOOLS", tools.DefaultGroups), "Tool groups to serve, comma-separated: data (the default), ops (Arc health and metrics), enterprise (licence, clustering and schedulers)")
+	toolGroups := flag.String("tools", envOrDefault("ARC_MCP_TOOLS", tools.DefaultGroups), "Tool groups to serve, comma-separated: data (the default), ops (Arc health and metrics), enterprise (licence, clustering and schedulers), admin (compaction, tiering and the cluster file manifest; needs an admin token)")
 	oauthFlags := registerOAuthFlags(flag.CommandLine)
 	version := flag.Bool("version", false, "Print version and exit")
 	extension := flag.Bool("extension", false, "Set only by the Claude Desktop extension's manifest: refuse to start unless the extension's settings arrived in the environment")
@@ -178,6 +179,10 @@ func main() {
 		os.Exit(2)
 	}
 	log.Printf("Tool groups: %s", groups)
+	if err := checkAdminConfig(groups, plan.callerTokens, *extension, *transport, httpToken, *insecureListen); err != nil {
+		fmt.Fprintf(os.Stderr, "Refusing to start: %v\n", err)
+		os.Exit(2)
+	}
 
 	if c := tools.ClampRowLimit(*maxRows); c != *maxRows {
 		log.Printf("max-rows %d is outside %d..%d; using %d", *maxRows, tools.MinRowLimit, tools.MaxRowLimit, c)
@@ -215,7 +220,10 @@ func main() {
 	// Create the Arc client (no network yet). In passthrough it sends each
 	// caller's token, verified by callerVerifier, and never one of its own.
 	// In oauth the token is the one the caller's identity maps to.
-	client, callerVerifier := newArcClient(plan, *arcURL, *arcToken, *timeout)
+	client, callerVerifier := newArcClient(plan, groups, *arcURL, *arcToken, *timeout)
+	if plan.callerTokens && groups.Admin && groups.Data {
+		log.Printf("WARNING: --tools serves data and admin together: a caller whose Arc token carries admin also queries with it (each such token is named once, when first verified). %s", adminWithDataAdvice(plan))
+	}
 
 	// oauth: the settings checked, the mapping file loaded and watched
 	// (SIGHUP from here on reloads it), the gate built. No network yet.
@@ -279,6 +287,7 @@ func main() {
 			os.Exit(2)
 		}
 	}
+	verified := false
 	if *arcToken != "" && healthy {
 		verifyCtx, verifyCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		permissions, err := client.VerifyToken(verifyCtx)
@@ -286,10 +295,22 @@ func main() {
 		if err != nil {
 			log.Printf("Warning: Arc token verification failed: %v", err)
 		} else {
-			for _, line := range tokenScopeLog(permissions, *transport == "http") {
+			if err := checkAdminToken(groups, permissions); err != nil {
+				fmt.Fprintf(os.Stderr, "Refusing to start: %v\n", err)
+				os.Exit(2)
+			}
+			verified = true
+			for _, line := range tokenScopeLog(permissions, *transport == "http", groups.Admin) {
 				log.Print(line)
 			}
 		}
+	}
+	switch {
+	case !groups.Admin || plan.callerTokens || verified:
+	case *arcToken == "":
+		log.Print("Warning: --tools admin: no Arc token is set, so arc_storage's calls get Arc's 401 unless Arc's authentication is off")
+	default:
+		log.Print("Warning: --tools admin: whether the Arc token has the admin permission was not checked; arc_storage answers needs_admin if it lacks it")
 	}
 
 	server := newMCPServer(plan, client, groups, *maxRows, *maxResponseSize)
@@ -333,13 +354,19 @@ func main() {
 // tokenScopeLog returns the startup log lines describing the permissions Arc
 // reports for the configured token: one line listing them, and one warning
 // naming every write-class permission (write, delete, admin), since arc-mcp's
-// tools only read. Advisory only: Arc enforces permissions, and a token's
-// RBAC roles (which /api/v1/auth/verify does not report) can grant more.
-func tokenScopeLog(permissions []string, remote bool) []string {
+// tools only read. With the admin group on there is no warning: its tools
+// need admin, which Arc grants every permission with, and checkAdminToken
+// has refused a token without it. Otherwise advisory: Arc enforces
+// permissions, and a token's RBAC roles (which /api/v1/auth/verify does not
+// report) can grant more, though never admin.
+func tokenScopeLog(permissions []string, remote, adminGroup bool) []string {
 	if len(permissions) == 0 {
 		return []string{"Arc token has no direct permissions; its access comes from RBAC roles, which this check cannot see"}
 	}
 	lines := []string{"Arc token permissions: " + strings.Join(permissions, ", ")}
+	if adminGroup {
+		return lines
+	}
 	var overScoped []string
 	for _, p := range permissions {
 		switch p {
@@ -586,15 +613,15 @@ func resolveToken(flagValue string) (string, error) {
 
 // serverInstructions is what every client receives on connect, for the tool
 // groups served: the data text alone by default, byte for byte what it was
-// before groups existed, and a paragraph on the operations tools and on the
-// Enterprise tool when they are on. Per-tool detail lives in the tool
+// before groups existed, and a paragraph on the operations tools, the
+// Enterprise tool and the admin tool when they are on. Per-tool detail lives in the tool
 // descriptions.
 func serverInstructions(maxRows int, groups tools.Groups) string {
 	var parts []string
 	switch {
 	case groups.Data:
 		parts = append(parts, dataInstructions(maxRows))
-	case groups.Enterprise:
+	case groups.Enterprise || groups.Admin:
 		parts = append(parts, serverOnlyLead)
 	default:
 		parts = append(parts, opsOnlyLead)
@@ -605,6 +632,9 @@ func serverInstructions(maxRows int, groups tools.Groups) string {
 	if groups.Enterprise {
 		parts = append(parts, enterpriseInstructions)
 	}
+	if groups.Admin {
+		parts = append(parts, adminInstructions)
+	}
 	return strings.Join(parts, "\n\n")
 }
 
@@ -612,14 +642,19 @@ func serverInstructions(maxRows int, groups tools.Groups) string {
 // there is no query to give habits for.
 const opsOnlyLead = "Arc is a time-series lakehouse. This server has only its operations tools: they report on the Arc server itself, and cannot read the data stored in it."
 
-// serverOnlyLead replaces the data text when the Enterprise tool is on
-// without the data tools, with or without the operations tools.
+// serverOnlyLead replaces the data text when the Enterprise or the admin
+// tool is on without the data tools, with or without the operations tools.
 const serverOnlyLead = "Arc is a time-series lakehouse. This server has only tools that report on the Arc server itself: they cannot read the data stored in it."
 
 // enterpriseInstructions is the paragraph on arc_enterprise.
 const enterpriseInstructions = "Enterprise tool: arc_enterprise reports Arc's licence, clustering, schedulers and cluster nodes; start with view capabilities. " +
 	"A feature that is not enabled or not licensed is a state to report, not a failure. " +
 	"Each answer comes from the Arc node at the configured URL, and answered_by names that node when Arc's answer does."
+
+// adminInstructions is the paragraph on arc_storage.
+const adminInstructions = "Admin tool: arc_storage reports compaction, tiered storage and the cluster's file manifest, with an admin token. " +
+	"A feature that is off, not licensed or not served, or a token without admin (needs_admin), is a state to report, not a failure. " +
+	"Each answer comes from the Arc node at the configured URL. Page cluster_files with next_cursor rather than asking for the first page again."
 
 // opsInstructions is the paragraph on the operations tools.
 const opsInstructions = "Operations tools: arc_health says whether Arc is alive and ready for traffic; " +
@@ -644,6 +679,59 @@ func dataInstructions(maxRows int) string {
 		"4. Start with a recent window and widen it deliberately.\n" +
 		"5. Arc blocks some words anywhere in a query, even as column names (load, copy, set, ...): double-quote such a name, as in \"load\".\n" +
 		"6. When a query fails, the error says why (a misspelled column and its candidates, a bad cast): fix the SQL rather than retrying it as is."
+}
+
+// checkAdminConfig refuses, before anything reaches the network, the static
+// configurations the admin group must not run in: arc-mcp's own token is
+// then an admin token. With the data tools in the same server, every query
+// would run with it (run two servers instead); over HTTP, every client of
+// the endpoint would act with it, so an inbound token is required, and
+// --insecure-listen refused. Passthrough and oauth (callerTokens) ask for no
+// token of arc-mcp's own: in passthrough each caller's Arc token decides; in
+// oauth the Arc token the operator's mapping gives each identity does, so
+// which identities can use arc_storage, and query with an admin token if the
+// data tools are on too, is the mapping's choice. Under --extension (static
+// mode over stdio, whose manifest passes --tools data) the advice names no
+// mode --extension refuses.
+func checkAdminConfig(groups tools.Groups, callerTokens, extension bool, transport, httpToken string, insecureListen bool) error {
+	if !groups.Admin || callerTokens {
+		return nil
+	}
+	const lead = "--tools admin needs an admin Arc token: "
+	switch {
+	case groups.Data && extension:
+		return errors.New(lead + "the data tools would query with it. The Claude Desktop extension serves the data tools (its manifest passes --tools data): run the admin group in a second arc-mcp, without --extension, with --tools=admin[,enterprise,ops] and the admin token")
+	case groups.Data:
+		return errors.New(lead + "the data tools would query with it. Run two servers, one with --tools=data[,ops,enterprise] and a read token, one with --tools=admin[,enterprise,ops] and the admin token (or use --auth-mode passthrough or oauth, where arc-mcp has no Arc token of its own)")
+	case transport == "http" && insecureListen && httpToken != "":
+		return errors.New(lead + "drop --insecure-listen")
+	case transport == "http" && insecureListen:
+		return errors.New(lead + "drop --insecure-listen, and set ARC_MCP_HTTP_TOKEN_FILE (or ARC_MCP_HTTP_TOKEN) so only your clients can use it")
+	case transport == "http" && httpToken == "":
+		return errors.New(lead + "over HTTP every client of the endpoint would act with it. Set ARC_MCP_HTTP_TOKEN_FILE (or ARC_MCP_HTTP_TOKEN), even on loopback")
+	}
+	return nil
+}
+
+// adminWithDataAdvice is the startup advice for data and admin together in
+// passthrough or oauth.
+func adminWithDataAdvice(plan authPlan) string {
+	if plan.oauth {
+		return "Map admin tokens only to the identities that need arc_storage, or serve the admin group from a second arc-mcp"
+	}
+	return "Give admin tokens only to the clients that need arc_storage, or serve the admin group from a second arc-mcp"
+}
+
+// checkAdminToken refuses the admin group when Arc verified the token and it
+// lacks admin: arc_storage could only answer needs_admin. Arc reads admin
+// from the token's own permissions, which verify reports in full (an RBAC
+// role never grants it). A token that could not be verified (Arc down, its
+// authentication off) is only warned about, by the caller.
+func checkAdminToken(groups tools.Groups, permissions []string) error {
+	if !groups.Admin || slices.Contains(permissions, "admin") {
+		return nil
+	}
+	return errors.New("--tools admin: Arc reports that the Arc token lacks the admin permission, so arc_storage could only answer needs_admin. Use an admin token for this server, or drop admin from --tools")
 }
 
 // checkPassthrough refuses the configurations passthrough cannot honour,
@@ -697,13 +785,17 @@ func checkArcEnforcesAuth(client *arc.Client, healthy bool, mode string) error {
 
 // newArcClient is the Arc client for plan. In passthrough it sends each
 // caller's token, verified by the returned verifier, and never one of its
-// own; in oauth, the Arc token the caller's identity maps to.
-func newArcClient(plan authPlan, arcURL, arcToken string, timeout time.Duration) (*arc.Client, *callerauth.Verifier) {
+// own; in oauth, the Arc token the caller's identity maps to. The verifier
+// is told whether the admin and data groups are served (an admin token is
+// warned about only when the data tools would query with it) before any
+// Verify.
+func newArcClient(plan authPlan, groups tools.Groups, arcURL, arcToken string, timeout time.Duration) (*arc.Client, *callerauth.Verifier) {
 	client := arc.NewClient(arcURL, arcToken, timeout)
 	if !plan.callerTokens {
 		return client, nil
 	}
 	v := callerauth.New(client)
+	v.AdminGroup, v.DataGroup = groups.Admin, groups.Data
 	if plan.oauth {
 		client.EnableMappedTokens(v.Forget)
 	} else {

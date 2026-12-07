@@ -76,14 +76,17 @@ func (c *Client) opsGet(ctx context.Context, path string, query url.Values) (*ht
 	return resp, nil
 }
 
-// GetJSON reads one of Arc's fixed JSON routes (the /api/v1/metrics family)
-// and returns its 200 answer decoded with exact numbers (see decodeWhole):
+// GetJSON reads one of Arc's fixed JSON routes (the /api/v1/metrics family,
+// and the routes arc_enterprise and arc_storage read) and returns its 200
+// answer decoded with exact numbers (see decodeWhole):
 // map[string]any for an object, []any for an array, json.Number for every
 // number.
 //
 // Every failure is a bare *Error, never wrapped, so callers can classify it:
-// a non-2xx answer as arcErrorFrom does, a body over the 64 MiB cap as
-// KindTooLarge, and a body that is not JSON as KindParse.
+// a non-2xx answer as arcErrorFrom does (plus Arc's own 404 for a route it
+// does not serve, see NotServed, and its 403 text, see AdminRequired and
+// LicenceRefused), a body over the 64 MiB cap as KindTooLarge, and a body
+// that is not JSON as KindParse.
 func (c *Client) GetJSON(ctx context.Context, path string, query url.Values) (any, error) {
 	resp, err := c.opsGet(ctx, path, query)
 	if err != nil {
@@ -100,6 +103,9 @@ func (c *Client) GetJSON(ctx context.Context, path string, query url.Values) (an
 		// forwards a path prefix (Arc then names /prefix/api/...) still reads
 		// as a wrong URL.
 		e.notServed = resp.StatusCode == http.StatusNotFound && errorField(snippet) == "Cannot GET "+path
+		if resp.StatusCode == http.StatusForbidden {
+			e.refusal = errorField(snippet)
+		}
 		return nil, e
 	}
 	raw, err := io.ReadAll(body)
@@ -122,6 +128,21 @@ func (c *Client) GetJSON(ctx context.Context, path string, query url.Values) (an
 func NotServed(err error) bool {
 	var ae *Error
 	return errors.As(err, &ae) && ae.notServed
+}
+
+// AdminRequired reports whether err is Arc's 403 for a token without the
+// admin permission on an admin-only route (auth.RequirePermission's text).
+func AdminRequired(err error) bool {
+	var ae *Error
+	return errors.As(err, &ae) && ae.Status == http.StatusForbidden && ae.refusal == "Permission denied: admin required"
+}
+
+// LicenceRefused reports whether err is Arc's 403 for a route whose
+// Enterprise licence no longer covers it ("Tiered storage requires an
+// enterprise license ..."): a licence that lapsed after startup.
+func LicenceRefused(err error) bool {
+	var ae *Error
+	return errors.As(err, &ae) && ae.Status == http.StatusForbidden && strings.Contains(ae.refusal, "requires an enterprise license")
 }
 
 // maxProbeBodyBytes caps how much of a /health or /ready answer is read.

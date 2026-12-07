@@ -18,7 +18,7 @@ func TestTokenScopeLog(t *testing.T) {
 		{"delete without write", []string{"read", "delete"}, "carries delete;"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			lines := tokenScopeLog(tc.permissions, false)
+			lines := tokenScopeLog(tc.permissions, false, false)
 			if want := "Arc token permissions: " + strings.Join(tc.permissions, ", "); lines[0] != want {
 				t.Fatalf("first line = %q, want %q", lines[0], want)
 			}
@@ -42,12 +42,21 @@ func TestTokenScopeLog(t *testing.T) {
 	}
 }
 
+// With the admin group on, the token's admin is what its tools need: no
+// over-scope warning, the permissions still listed.
+func TestTokenScopeLog_AdminGroup(t *testing.T) {
+	lines := tokenScopeLog([]string{"read", "write", "delete", "admin"}, true, true)
+	if len(lines) != 1 || lines[0] != "Arc token permissions: read, write, delete, admin" {
+		t.Errorf("admin group: %v", lines)
+	}
+}
+
 // An RBAC-only token (created with "permissions": []) reports no direct
 // permissions. That is not "read-only": its roles decide, and verify does not
 // report them, so the log must say so rather than print an empty list.
 func TestTokenScopeLog_NoDirectPermissions(t *testing.T) {
 	for _, perms := range [][]string{nil, {}} {
-		lines := tokenScopeLog(perms, false)
+		lines := tokenScopeLog(perms, false, false)
 		if len(lines) != 1 || !strings.Contains(lines[0], "RBAC roles") {
 			t.Fatalf("tokenScopeLog(%v) = %v", perms, lines)
 		}

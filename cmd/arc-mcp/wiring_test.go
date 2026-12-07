@@ -68,7 +68,7 @@ func serve(t *testing.T, mode string, fake *wiringArc, oauthArgs ...string) *htt
 	arcSrv := httptest.NewServer(fake)
 	t.Cleanup(arcSrv.Close)
 	plan, _ := planFor(mode)
-	client, v := newArcClient(plan, arcSrv.URL, "", 5*time.Second)
+	client, v := newArcClient(plan, tools.Groups{Data: true, Ops: true}, arcSrv.URL, "", 5*time.Second)
 	var om *oauthMode
 	if plan.oauth {
 		fs := flag.NewFlagSet("t", flag.ContinueOnError)

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -48,8 +49,11 @@ const (
 
 // Verifier verifies callers' tokens with Arc and remembers valid ones.
 type Verifier struct {
-	client *arc.Client
-	now    func() time.Time
+	// AdminGroup and DataGroup are set when the admin and the data tool
+	// groups are served: set them before the first Verify.
+	AdminGroup, DataGroup bool
+	client                *arc.Client
+	now                   func() time.Time
 	// verifyCaller is client.VerifyCaller; tests replace it.
 	verifyCaller func(context.Context, string) (arc.Caller, error)
 	slots        chan struct{}
@@ -240,7 +244,13 @@ func (v *Verifier) Forget(token string) {
 
 // warnOverScoped logs once per token id when a caller's token carries more
 // than read: arc-mcp only reads, and the caller should use a read token.
+// With the admin group on, an admin token is what its tools need, and is not
+// warned about unless the data tools are on too: they then query with it.
 func (v *Verifier) warnOverScoped(caller arc.Caller) {
+	admin := slices.Contains(caller.Permissions, "admin")
+	if v.AdminGroup && admin && !v.DataGroup {
+		return
+	}
 	var over []string
 	for _, p := range caller.Permissions {
 		switch p {
@@ -259,7 +269,14 @@ func (v *Verifier) warnOverScoped(caller arc.Caller) {
 	}
 	v.mu.Unlock()
 	if !seen && !full {
-		log.Printf("WARNING: caller arc-token:%d carries %s; arc-mcp only reads, so a read token is enough", caller.ID, strings.Join(over, ", "))
+		advice := "arc-mcp only reads, so a read token is enough"
+		switch {
+		case v.AdminGroup && admin:
+			advice = "the data tools also query with it: give an admin token only to callers that need arc_storage, or serve the admin group from a second arc-mcp"
+		case v.AdminGroup:
+			advice = "arc-mcp only reads: arc_storage needs admin, every other tool a read token"
+		}
+		log.Printf("WARNING: caller arc-token:%d carries %s; %s", caller.ID, strings.Join(over, ", "), advice)
 	}
 }
 

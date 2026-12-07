@@ -15,6 +15,10 @@ const (
 	// GroupEnterprise is arc_enterprise: Arc's licence, clustering and
 	// schedulers, all Enterprise features, read with any valid token. Opt-in.
 	GroupEnterprise = "enterprise"
+	// GroupAdmin is arc_storage: compaction, tiered storage and the
+	// cluster's file manifest, which Arc serves only to an admin token.
+	// Opt-in, and named for the token it needs: compaction is in Arc OSS.
+	GroupAdmin = "admin"
 )
 
 // DefaultGroups is the value --tools has when nothing sets it.
@@ -25,6 +29,7 @@ type Groups struct {
 	Data       bool
 	Ops        bool
 	Enterprise bool
+	Admin      bool
 }
 
 // String lists the enabled groups in registration order, as --tools takes
@@ -39,6 +44,9 @@ func (g Groups) String() string {
 	}
 	if g.Enterprise {
 		names = append(names, GroupEnterprise)
+	}
+	if g.Admin {
+		names = append(names, GroupAdmin)
 	}
 	return strings.Join(names, ",")
 }
@@ -66,8 +74,10 @@ func ParseGroups(value string) (Groups, error) {
 			g.Ops = true
 		case GroupEnterprise:
 			g.Enterprise = true
+		case GroupAdmin:
+			g.Admin = true
 		default:
-			return Groups{}, fmt.Errorf("unknown tool group %q in --tools/ARC_MCP_TOOLS; the groups are %s, %s and %s", strings.TrimSpace(item), GroupData, GroupOps, GroupEnterprise)
+			return Groups{}, fmt.Errorf("unknown tool group %q in --tools/ARC_MCP_TOOLS; the groups are %s, %s, %s and %s", strings.TrimSpace(item), GroupData, GroupOps, GroupEnterprise, GroupAdmin)
 		}
 		names++
 	}

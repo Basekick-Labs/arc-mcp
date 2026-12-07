@@ -568,14 +568,20 @@ func schedulerArea(v any) (*EnterpriseArea, []any) {
 // maxChars (all n when maxChars is 0): lists lose whole items from the end.
 // failed is set when not even k = 0 fits.
 func fit(res EnterpriseResult, n int, set func(r *EnterpriseResult, k int), maxChars int) (EnterpriseResult, string, string) {
-	render := func(k int) (EnterpriseResult, string, bool) {
+	return fitItems(res, "arc_enterprise", res.View, n, set, maxChars)
+}
+
+// fitItems is fit for any answer type; tool and view name it in the log and
+// in the too-small text.
+func fitItems[R any](res R, tool, view string, n int, set func(r *R, k int), maxChars int) (R, string, string) {
+	render := func(k int) (R, string, bool) {
 		r := res
 		if set != nil {
 			set(&r, k)
 		}
 		text, err := compactJSON(r)
 		if err != nil {
-			log.Printf("arc_enterprise %s: rendering the answer: %v", res.View, err)
+			log.Printf("%s %s: rendering the answer: %v", tool, view, err)
 			return r, "", false
 		}
 		return r, text, maxChars <= 0 || len(text) <= maxChars
@@ -586,7 +592,7 @@ func fit(res EnterpriseResult, n int, set func(r *EnterpriseResult, k int), maxC
 		return r, "", errNotArc.Error()
 	}
 	if _, _, ok := render(0); !ok || n == 0 {
-		return res, "", tooSmallText("Arc's "+res.View+" answer", maxChars)
+		return res, "", tooSmallText("Arc's "+view+" answer", maxChars)
 	}
 	// render(lo) fits and render(hi+1) does not: the largest k that fits.
 	lo, hi := 0, n-1
