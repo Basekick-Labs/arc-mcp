@@ -342,9 +342,9 @@ func TestOAuthScopesGivenOnce(t *testing.T) {
 			t.Errorf("%q: %v, want the repeat refused", kv, err)
 		}
 	}
-	// Given, but naming no scope: refused, with the variable set or not.
+	// Given, but naming no scope: refused (with the variable set: below).
 	for _, v := range []string{"", " ", " , "} {
-		if _, err := setup("--oauth-scopes", v); err == nil || !strings.Contains(err.Error(), "--oauth-scopes names no scope") {
+		if _, err := setup("--oauth-scopes", v); err == nil || !strings.Contains(err.Error(), "--oauth-scopes/ARC_MCP_OAUTH_SCOPES names no scope") {
 			t.Errorf("--oauth-scopes %q: %v, want refused", v, err)
 		}
 	}
@@ -359,8 +359,20 @@ func TestOAuthScopesGivenOnce(t *testing.T) {
 	if om, err := setup("--oauth-scopes", "arc"); err != nil || om.scopes != "arc" {
 		t.Fatalf("variable and one flag: %v, %+v", err, om)
 	}
-	if _, err := setup("--oauth-scopes="); err == nil || !strings.Contains(err.Error(), "--oauth-scopes names no scope") {
+	if _, err := setup("--oauth-scopes="); err == nil || !strings.Contains(err.Error(), "--oauth-scopes/ARC_MCP_OAUTH_SCOPES names no scope") {
 		t.Fatalf("variable and an empty flag: %v, want refused", err)
+	}
+	for _, v := range []string{"", " ", " , "} {
+		if _, err := setup("--oauth-scopes", v); err == nil || !strings.Contains(err.Error(), "--oauth-scopes/ARC_MCP_OAUTH_SCOPES names no scope") {
+			t.Errorf("variable set, --oauth-scopes %q: %v, want refused", v, err)
+		}
+	}
+	// The variable alone, naming no scope: refused too.
+	for _, v := range []string{" ", ",", " , "} {
+		t.Setenv(envOAuthScopes, v)
+		if _, err := setup(); err == nil || !strings.Contains(err.Error(), "--oauth-scopes/ARC_MCP_OAUTH_SCOPES names no scope") {
+			t.Errorf("ARC_MCP_OAUTH_SCOPES=%q: %v, want refused", v, err)
+		}
 	}
 	t.Setenv(envOAuthScopes, "")
 	if om, err := setup(); err != nil || om.scopes != "none" {

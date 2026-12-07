@@ -79,7 +79,7 @@ A boolean flag takes its value with `=` (`--insecure=false`) or as the next argu
 - when such an argument names a flag written with an en or em dash, a Unicode hyphen or minus sign, or a slash in place of `--` (`—tls-cert`, `/tls-cert`), since the flag would be lost;
 - on any such argument in oauth mode.
 
-A flag given twice keeps its last value, except `--oauth-scopes` in oauth mode: given twice it refuses the start, since `--oauth-scopes mcp:read --oauth-scopes arc` would require only `arc`; so does an `--oauth-scopes` that names no scope.
+A flag given twice keeps its last value, except `--oauth-scopes` in oauth mode: given twice it refuses the start, since `--oauth-scopes mcp:read --oauth-scopes arc` would require only `arc`; so does an `--oauth-scopes` or `ARC_MCP_OAUTH_SCOPES` that names no scope (only spaces or commas, or an empty `--oauth-scopes`).
 
 ### Token hygiene
 

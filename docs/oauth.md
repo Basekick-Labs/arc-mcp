@@ -91,10 +91,12 @@ reason as `auth=<reason>`, for example `auth=unmapped` or
     next argument (`--oauth-untyped-tokens false`);
   - with `--oauth-scopes` given more than once on the command line, since
     `--oauth-scopes mcp:read --oauth-scopes arc` would require only `arc`
-    (give every scope in one value), or given with no scope (`--oauth-scopes=`
-    would require none over a set `ARC_MCP_OAUTH_SCOPES`). Any other flag
-    given twice keeps its last value, and one `--oauth-scopes` replaces
-    `ARC_MCP_OAUTH_SCOPES`, as every flag replaces its variable;
+    (give every scope in one value), or when `--oauth-scopes` or
+    `ARC_MCP_OAUTH_SCOPES` names no scope (`--oauth-scopes=` would require
+    none over a set `ARC_MCP_OAUTH_SCOPES`; leave both unset or empty for
+    none). Any other flag given twice keeps its last value, and one
+    `--oauth-scopes` replaces `ARC_MCP_OAUTH_SCOPES`, as every flag replaces
+    its variable;
   - when Arc's authentication is off. If Arc is unreachable at startup,
     arc-mcp only warns, and answers 503 until Arc is back.
 - **TLS and the Arc URL.**

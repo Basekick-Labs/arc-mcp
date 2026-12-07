@@ -200,10 +200,11 @@ func setupOAuth(s oauthSettings, arcVerify httpserve.Verifier) (*oauthMode, erro
 	if err != nil {
 		return nil, err
 	}
-	// An empty --oauth-scopes (an empty templated value) would replace a
-	// set ARC_MCP_OAUTH_SCOPES and require no scope at all.
-	if len(scopes) == 0 && *s.scopesGiven > 0 {
-		return nil, errors.New("--oauth-scopes names no scope: leave it out, with ARC_MCP_OAUTH_SCOPES unset or empty, to require none")
+	// A value that names no scope (an empty --oauth-scopes over a set
+	// ARC_MCP_OAUTH_SCOPES, or only spaces and commas) would require no
+	// scope at all. Only an unset or empty variable and no flag mean none.
+	if len(scopes) == 0 && (*s.scopesGiven > 0 || *s.scopes != "") {
+		return nil, errors.New("--oauth-scopes/ARC_MCP_OAUTH_SCOPES names no scope: leave --oauth-scopes out and ARC_MCP_OAUTH_SCOPES unset or empty to require none")
 	}
 	audience := *s.audience
 	if audience == "" {
