@@ -24,7 +24,7 @@ func TestServerInstructions(t *testing.T) {
 // With the default group, a client receives the data text alone, with no
 // operations paragraph.
 func TestServerInstructions_DefaultIsUnchanged(t *testing.T) {
-	groups, _, err := tools.ParseGroups(tools.DefaultGroups)
+	groups, err := tools.ParseGroups(tools.DefaultGroups)
 	if err != nil {
 		t.Fatal(err)
 	}

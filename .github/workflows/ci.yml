@@ -146,6 +146,25 @@ jobs:
           grep -qF 'assert_match version.to_s, shell_output("#{bin}/arc-mcp --version")' "$f"
           tar -xzf "dist/arc-mcp_${v}_linux_amd64.tar.gz" -C "$RUNNER_TEMP" arc-mcp
           test "$("$RUNNER_TEMP/arc-mcp" --version)" = "$v"
+      - name: Check each archive's architecture
+        # The formula job installs each archive on its own platform, but an
+        # arm64 Mac would also run an amd64 binary (Rosetta). One file(1)
+        # here, on one runner. Anchored, so a universal (fat) binary fails;
+        # the Mach-O patterns take both libmagic wordings ("64-bit x86_64
+        # executable", "64-bit executable x86_64").
+        run: |
+          v=$(jq -r .version dist/metadata.json)
+          for c in 'linux_amd64|^ELF 64-bit LSB (pie )?executable, x86-64,' \
+                   'linux_arm64|^ELF 64-bit LSB (pie )?executable, ARM aarch64,' \
+                   'darwin_amd64|^Mach-O 64-bit (x86_64 executable|executable x86_64)' \
+                   'darwin_arm64|^Mach-O 64-bit (arm64 executable|executable arm64)'; do
+            p=${c%%|*}
+            mkdir -p "$RUNNER_TEMP/arch/$p"
+            tar -xzf "dist/arc-mcp_${v}_${p}.tar.gz" -C "$RUNNER_TEMP/arch/$p" arc-mcp
+            out=$(file -b "$RUNNER_TEMP/arch/$p/arc-mcp")
+            echo "$p: $out"
+            grep -qE "${c#*|}" <<<"$out" || { echo "::error::$p archive holds: $out"; exit 1; }
+          done
       - name: Check the extension bundle
         # The bundle the universal binary's hook packed (mcpb/pack.sh): named
         # with GoReleaser's version, listed in checksums.txt, its manifest
@@ -178,14 +197,34 @@ jobs:
     # Installs the dry run's formula the way brew installs the released one,
     # from the local archives: Homebrew refuses a formula file outside a tap,
     # so it goes into a throwaway local tap, its URLs rewritten to file://
-    # (the sha256s stay valid). Then the formula's own test. The macOS leg
-    # runs the darwin archive's binary.
+    # (the sha256s stay valid). Then the formula's own test. One leg per
+    # archive the formula ships: each checks that its runner has the
+    # architecture it stands for, and that brew installed that platform's
+    # binary byte for byte (the formula picks the archive by CPU).
+    # release.yml's brew-smoke runs the same four legs; change both together.
+    # - ubuntu-26.04-arm is pinned (there is no -latest arm label): move it
+    #   when ubuntu-latest moves to a newer Ubuntu.
+    # - macos-26-intel: GitHub's Intel images are held back at the
+    #   2026-08-24 image (Homebrew 6.0.18), so this leg proves the install on
+    #   that image, not on the Homebrew an Intel user runs today. Homebrew
+    #   lists macOS Intel as Tier 3 and plans to stop running on Intel in or
+    #   after September 2027; GitHub has announced no end date for
+    #   macos-26-intel (macOS 15 Intel retires 2027-11-29). When the leg
+    #   fails because Homebrew or the image dropped Intel, drop it (here and
+    #   in brew-smoke). If it is cancelled for want of a runner twice in a
+    #   week, run it on push to main only: build the include list with
+    #   fromJSON on github.event_name.
     name: Formula (${{ matrix.os }})
     needs: release-dry-run
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        include:
+          - { os: ubuntu-latest, arch: x86_64, platform: linux_amd64 }
+          - { os: ubuntu-26.04-arm, arch: aarch64, platform: linux_arm64 }
+          - { os: macos-latest, arch: arm64, platform: darwin_arm64 }
+          - { os: macos-26-intel, arch: x86_64, platform: darwin_amd64 }
     runs-on: ${{ matrix.os }}
     permissions: {}
     env:
@@ -193,7 +232,15 @@ jobs:
       HOMEBREW_NO_ANALYTICS: '1'
       HOMEBREW_NO_INSTALL_CLEANUP: '1'
       HOMEBREW_NO_ENV_HINTS: '1'
+      ARCH: ${{ matrix.arch }}
+      PLATFORM: ${{ matrix.platform }}
     steps:
+      - name: Check the runner's architecture
+        run: |
+          m=$(uname -m)
+          if [ "$m" != "$ARCH" ]; then
+            echo "::error::this runner is $m; the leg tests $PLATFORM ($ARCH)"; exit 1
+          fi
       - uses: actions/download-artifact@v4
         with:
           name: release-dry-run
@@ -206,6 +253,11 @@ jobs:
             echo "::error::no Homebrew at /home/linuxbrew/.linuxbrew on this runner image"; exit 1
           fi
           echo /home/linuxbrew/.linuxbrew/bin >> "$GITHUB_PATH"
+      - name: Show Homebrew
+        # For the log only: never fails the leg.
+        run: |
+          brew --version || true
+          brew config || true
       - name: Install from a local tap and run the formula's test
         run: |
           v=$(jq -r .version dist/metadata.json)
@@ -217,6 +269,11 @@ jobs:
             echo "::error::a formula URL still points at a release"; exit 1
           fi
           brew install local/arcmcp-ci/arc-mcp
+          a="dist/arc-mcp_${v}_${PLATFORM}.tar.gz"
+          tar -xzf "$a" -C "$RUNNER_TEMP" arc-mcp
+          if ! cmp "$RUNNER_TEMP/arc-mcp" "$(brew --prefix)/bin/arc-mcp"; then
+            echo "::error::brew did not install the binary of $a"; exit 1
+          fi
           test "$(arc-mcp --version)" = "$v"
           brew test local/arcmcp-ci/arc-mcp
 
@@ -302,6 +359,13 @@ jobs:
           helm template t helm/arc-mcp --set auth.mode=passthrough --set http.tlsUpstream=true --set arc.insecure=true >/dev/null
           if helm template t helm/arc-mcp --set auth.mode=passthrough --set arc.insecure=true >/dev/null 2>&1; then echo "passthrough TLS guard missing"; exit 1; fi
           if helm template t helm/arc-mcp --set auth.mode=passthrough --set http.tlsUpstream=true --set arc.insecure=true --set arc.token=x >/dev/null 2>&1; then echo "passthrough guard missing"; exit 1; fi
+          # arc.tools must name a tool group, as a list or one string; an
+          # empty, blank or null one fails the render.
+          helm template t helm/arc-mcp --set http.tokenSecretRef.name=tok --set-string arc.tools=ops | grep -A1 'name: ARC_MCP_TOOLS' | grep -qF 'value: "ops"'
+          for v in 'arc.tools=[]' 'arc.tools=[""]' 'arc.tools=["",""]' 'arc.tools=[" "]' 'arc.tools=""' 'arc.tools=" , "' 'arc.tools=null'; do
+            if out=$(helm template t helm/arc-mcp --set http.tokenSecretRef.name=tok --set-json "$v" 2>&1); then echo "arc.tools guard missing ($v)"; exit 1; fi
+            grep -qF 'arc.tools names no tool group' <<<"$out" || { echo "arc.tools guard: wrong message ($v)"; exit 1; }
+          done
           # auth.mode=oauth: the minimal render, every oauth value at a
           # non-default (each must reach the env), and each guard with its
           # own message.

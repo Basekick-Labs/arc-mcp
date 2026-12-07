@@ -79,6 +79,8 @@ A boolean flag takes its value with `=` (`--insecure=false`) or as the next argu
 - when such an argument names a flag written with an en or em dash, a Unicode hyphen or minus sign, or a slash in place of `--` (`—tls-cert`, `/tls-cert`), since the flag would be lost;
 - on any such argument in oauth mode.
 
+A flag given twice keeps its last value, except `--oauth-scopes` in oauth mode: given twice it refuses the start, since `--oauth-scopes mcp:read --oauth-scopes arc` would require only `arc`; so does an `--oauth-scopes` or `ARC_MCP_OAUTH_SCOPES` that names no scope (only spaces or commas, or an empty `--oauth-scopes`).
+
 ### Token hygiene
 
 Use a dedicated, short-lived Arc token with only the `read` permission for
@@ -388,8 +390,11 @@ Two more tools report on the Arc server itself rather than on the data in it.
 They are off by default, so a data-only setup never sees them: turn them on
 with `--tools=data,ops` (or `ARC_MCP_TOOLS=data,ops`), or serve them alone with
 `--tools=ops`. A name that is not a group stops arc-mcp at startup with the list
-of valid ones; an empty value means `data`. In the Helm chart, set `arc.tools`
-as a list: `--set 'arc.tools={data,ops}'`.
+of valid ones, and so does a value that names no group (`--tools=`, or only
+commas): `data` could be more than was asked for. For `data`, give
+`--tools=data`, or leave `--tools` out and `ARC_MCP_TOOLS` unset or empty. In
+the Helm chart, set `arc.tools` as a list: `--set 'arc.tools={data,ops}'`; a
+list that names no group (or `null`) fails the render.
 
 ### arc_health
 

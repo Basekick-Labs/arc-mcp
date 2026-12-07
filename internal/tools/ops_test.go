@@ -332,7 +332,7 @@ func TestRegisterAll_DefaultToolsListIsUnchanged(t *testing.T) {
 		}
 		return string(b)
 	}
-	groups, _, err := ParseGroups(DefaultGroups)
+	groups, err := ParseGroups(DefaultGroups)
 	if err != nil {
 		t.Fatal(err)
 	}
