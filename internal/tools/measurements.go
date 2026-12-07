@@ -455,9 +455,10 @@ func describeColumns(ctx context.Context, client *arc.Client, database, measurem
 
 // describeRefused reports whether Arc refused the DESCRIBE statement itself,
 // as opposed to failing for a reason a second query would hit too: a
-// validation refusal (400), a rejected query, or a 500 that is a DuckDB
-// parser error. Other 500s (a corrupt file, out of memory)
-// would fail the fallback query too.
+// validation refusal or, from Arc 27.01.1, a DuckDB statement error (400), a
+// rejected query, or, from an older Arc, a 500 that is a DuckDB parser error.
+// Other 500s (a corrupt file; out of memory before 27.01.1) and 503s (out of
+// memory, storage, network) would fail the fallback query too.
 func describeRefused(err error) bool {
 	var ae *arc.Error
 	if !errors.As(err, &ae) {

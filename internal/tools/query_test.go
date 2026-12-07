@@ -265,6 +265,9 @@ func TestDescribe_FallbackOnlyWhenDescribeIsRefused(t *testing.T) {
 		{"400 refusal", 400, `{"success":false,"error":"Dangerous SQL operation not allowed"}`, true},
 		{"500 parser error", 500, `{"success":false,"error":"Parser Error: syntax error at or near DESCRIBE"}`, true},
 		{"500 other DuckDB error", 500, `{"success":false,"error":"IO Error: corrupt file. LINE 1: DESCRIBE SELECT * FROM read_parquet(...)"}`, false},
+		// Arc 27.01.1 and later: a statement error is 400, a storage error 503.
+		{"400 DuckDB statement error", 400, `{"success":false,"error":"arrow query failed: Parser Error: syntax error at or near \"DESCRIBE\""}`, true},
+		{"503 DuckDB storage error", 503, `{"success":false,"error":"arrow query failed: IO Error: Cannot open file \"<path>\": Permission denied"}`, false},
 		{"200 with success false", 200, `{"success":false,"error":"Catalog Error"}`, true},
 		{"504 timeout", 504, `{"error":"timeout"}`, false},
 		{"503 unavailable", 503, `{"error":"cold tier unavailable"}`, false},

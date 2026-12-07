@@ -341,25 +341,30 @@ func TestDescribe_FallbackColumnsTimeGates(t *testing.T) {
 func TestDescribe_StatsOutOfMemory(t *testing.T) {
 	tests := []struct {
 		name, body, want string
+		newStatus        int
 	}{
 		{"out of memory", `{"success":false,"error":"arrow query failed: Out of Memory Error: failed to allocate data of size 64.0 MiB (3.7 GiB/3.7 GiB used)"}`,
-			"not computed (Arc ran out of memory)"},
-		{"other DuckDB error", `{"success":false,"error":"Binder Error: Referenced column \"time\" not found"}`,
-			`not computed: The query failed: Binder Error: Referenced column "time" not found`},
+			"not computed (Arc ran out of memory)", 503},
+		{"other DuckDB error", `{"success":false,"error":"arrow query failed: Binder Error: Referenced column \"time\" not found"}`,
+			`not computed: The query failed: Binder Error: Referenced column "time" not found`, 400},
 	}
+	// 500: an Arc before 27.01.1. 27.01.1 and later answer out of memory
+	// with 503 and a statement error with 400, with the same bodies.
 	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			fake := &fakeArc{reply: func(sql string) (int, string) {
-				if strings.HasPrefix(sql, "DESCRIBE") {
-					return 200, describeBodyMs(30)
+		for _, status := range []int{500, tt.newStatus} {
+			t.Run(fmt.Sprintf("%s %d", tt.name, status), func(t *testing.T) {
+				fake := &fakeArc{reply: func(sql string) (int, string) {
+					if strings.HasPrefix(sql, "DESCRIBE") {
+						return 200, describeBodyMs(30)
+					}
+					return status, tt.body
+				}}
+				text := describeCPU(t, fake, 5*time.Second)
+				if want := statsBlock(tt.want, tt.want, tt.want); !strings.HasSuffix(text, want) {
+					t.Errorf("want suffix %q\ngot:\n%s", want, text)
 				}
-				return 500, tt.body
-			}}
-			text := describeCPU(t, fake, 5*time.Second)
-			if want := statsBlock(tt.want, tt.want, tt.want); !strings.HasSuffix(text, want) {
-				t.Errorf("want suffix %q\ngot:\n%s", want, text)
-			}
-		})
+			})
+		}
 	}
 }
 
@@ -388,6 +393,9 @@ func TestDescribe_DescribeFailureReason(t *testing.T) {
 			"Could not describe the measurement: Arc timed out."},
 		{"out of memory", func(context.Context) (int, string) {
 			return 500, `{"success":false,"error":"Out of Memory Error: failed to allocate"}`
+		}, "Could not describe the measurement: Arc ran out of memory."},
+		{"out of memory, Arc 27.01.1 (503)", func(context.Context) (int, string) {
+			return 503, `{"success":false,"error":"arrow query failed: Out of Memory Error: failed to allocate data of size 16.0 MiB (16.0 MiB/28.6 MiB used)\n\nPossible solutions:\n* Reducing the number of threads (SET threads=X)"}`
 		}, "Could not describe the measurement: Arc ran out of memory."},
 	}
 	for _, tt := range tests {
