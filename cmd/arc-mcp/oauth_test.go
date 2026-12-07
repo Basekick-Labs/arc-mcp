@@ -307,3 +307,66 @@ type nopVerifier struct{}
 func (nopVerifier) Verify(context.Context, string) (*oauth.Token, error) {
 	return nil, errors.New("no")
 }
+
+// --oauth-scopes given twice on the command line is refused: only the last
+// value would be required, fewer scopes than written. One value with every
+// scope, or the variable with one flag over it (a flag replaces its
+// variable, as every flag does), starts. The usage names the value
+// "scopes" (the flag is no plain string flag, so it would say "value").
+func TestOAuthScopesGivenOnce(t *testing.T) {
+	dir := t.TempDir()
+	mapping := filepath.Join(dir, "m.json")
+	iss := "http://127.0.0.1:18121/realms/arc"
+	if err := os.WriteFile(mapping, []byte(`{"issuer":"`+iss+`","identities":[{"subject":"s","arc_token":"t","name":"alice"}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	arcVerify := func(context.Context, string) (string, error) { return "arc-token:1", nil }
+	base := []string{"--oauth-issuer", iss, "--oauth-resource", "http://127.0.0.1:18122/mcp", "--oauth-mapping-file", mapping}
+	setup := func(kv ...string) (*oauthMode, error) {
+		fs := flag.NewFlagSet("t", flag.ContinueOnError)
+		s := registerOAuthFlags(fs)
+		if err := fs.Parse(append(append([]string{}, base...), kv...)); err != nil {
+			t.Fatal(err)
+		}
+		return setupOAuth(s, arcVerify)
+	}
+	for _, kv := range [][]string{
+		{"--oauth-scopes", "mcp:read", "--oauth-scopes", "arc"},
+		{"--oauth-scopes=mcp:read", "--oauth-scopes=arc"},
+		{"--oauth-scopes", "arc", "--oauth-scopes", "arc"},
+		{"--oauth-scopes", "a", "--oauth-scopes", "b", "--oauth-scopes", "c"},
+	} {
+		_, err := setup(kv...)
+		n := strings.Count(strings.Join(kv, " "), "--oauth-scopes")
+		if err == nil || !strings.Contains(err.Error(), "--oauth-scopes is given "+string(rune('0'+n))+" times") {
+			t.Errorf("%q: %v, want the repeat refused", kv, err)
+		}
+	}
+	om, err := setup("--oauth-scopes", "mcp:read arc")
+	if err != nil || om.scopes != "mcp:read arc" {
+		t.Fatalf("one value: %v, %+v", err, om)
+	}
+	t.Setenv(envOAuthScopes, "from-env")
+	if om, err := setup(); err != nil || om.scopes != "from-env" {
+		t.Fatalf("variable alone: %v, %+v", err, om)
+	}
+	if om, err := setup("--oauth-scopes", "arc"); err != nil || om.scopes != "arc" {
+		t.Fatalf("variable and one flag: %v, %+v", err, om)
+	}
+	fs := flag.NewFlagSet("t", flag.ContinueOnError)
+	registerOAuthFlags(fs)
+	if name, _ := flag.UnquoteUsage(fs.Lookup("oauth-scopes")); name != "scopes" {
+		t.Errorf("usage names the value %q, want scopes", name)
+	}
+	// The binary: refused at startup in oauth mode, before the server
+	// starts; outside oauth any oauth flag is refused, as before.
+	listen := append([]string{"--transport", "http", "--listen", "127.0.0.1:0", "--auth-mode", "oauth"}, base...)
+	code, _, stderr := runArcMCP(t, append(listen, "--oauth-scopes", "mcp:read", "--oauth-scopes", "arc")...)
+	if code != 2 || indexOf(stderrLines(stderr), "Refusing to start: --oauth-scopes is given 2 times") < 0 || strings.Contains(stderr, "oauth: issuer") {
+		t.Fatalf("oauth, repeat: exit %d\nstderr:\n%s", code, stderr)
+	}
+	code, _, stderr = runArcMCP(t, "--oauth-scopes", "a", "--oauth-scopes", "b")
+	if code != 2 || !strings.Contains(stderr, "Refusing to start: --oauth-scopes is set but --auth-mode is static") {
+		t.Fatalf("static, repeat: exit %d\nstderr:\n%s", code, stderr)
+	}
+}

@@ -58,7 +58,7 @@ reason as `auth=<reason>`, for example `auth=unmapped` or
 | `--oauth-resource` | `ARC_MCP_OAUTH_RESOURCE` | This server's public MCP URL, as clients are configured with it | required |
 | `--oauth-audience` | `ARC_MCP_OAUTH_AUDIENCE` | The `aud` value tokens must carry | `--oauth-resource` |
 | `--oauth-jwks-url` | `ARC_MCP_OAUTH_JWKS_URL` | The authorization server's key set URL | discovered from the issuer |
-| `--oauth-scopes` | `ARC_MCP_OAUTH_SCOPES` | Scopes every token must carry, space- or comma-separated (not `offline_access`) | none |
+| `--oauth-scopes` | `ARC_MCP_OAUTH_SCOPES` | Scopes every token must carry, space- or comma-separated, in one value (not `offline_access`) | none |
 | `--oauth-mapping-file` | `ARC_MCP_OAUTH_MAPPING_FILE` | The identity-to-Arc-token mapping | required |
 | `--oauth-untyped-tokens` | `ARC_MCP_OAUTH_UNTYPED_TOKENS` | Also accept access tokens typed `JWT`, or untyped (see [below](#untyped-access-tokens)) | `false` |
 | `--oauth-proxy-from-env` | `ARC_MCP_OAUTH_PROXY_FROM_ENV` | Fetch the issuer's metadata and keys through `HTTPS_PROXY` (https only) | `false` |
@@ -89,6 +89,11 @@ reason as `auth=<reason>`, for example `auth=unmapped` or
     would leave `mcp:write` over and require fewer scopes than meant. Quote
     a value that holds a space; a boolean takes its value with `=` or as the
     next argument (`--oauth-untyped-tokens false`);
+  - with `--oauth-scopes` given more than once on the command line:
+    `--oauth-scopes mcp:read --oauth-scopes arc` would require only `arc`.
+    Give every scope in one value. (Any other flag given twice keeps its
+    last value, and one `--oauth-scopes` replaces `ARC_MCP_OAUTH_SCOPES`,
+    as every flag replaces its variable.)
   - when Arc's authentication is off. If Arc is unreachable at startup,
     arc-mcp only warns, and answers 503 until Arc is back.
 - **TLS and the Arc URL.**
