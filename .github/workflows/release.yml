@@ -246,25 +246,18 @@ jobs:
           grep -q "arc-mcp serving" /tmp/smoke-http.log
           test "$code" = 401
 
-  brew-smoke:
-    # Installs the formula GoReleaser just pushed, from the public tap, the
-    # way users will, and runs its test. A prerelease gets no formula
-    # (skip_upload: auto in .goreleaser.yml), so the job skips it by the same
-    # semver rule: a "-" in the version, build metadata aside.
-    name: Homebrew smoke test (${{ matrix.os }})
-    needs: goreleaser
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+  brew-gate:
+    # A prerelease gets no formula (skip_upload: auto in .goreleaser.yml), so
+    # brew-smoke skips it by the same semver rule: a "-" in the version,
+    # build metadata aside. Decided here, on one Linux runner, so a
+    # prerelease takes no macOS runner for a smoke test that would skip.
+    name: Homebrew smoke gate
+    runs-on: ubuntu-latest
     permissions: {}
     env:
       TAG: ${{ github.event.inputs.tag || github.ref_name }}
-      HOMEBREW_NO_AUTO_UPDATE: '1'
-      HOMEBREW_NO_ANALYTICS: '1'
-      HOMEBREW_NO_INSTALL_CLEANUP: '1'
-      HOMEBREW_NO_ENV_HINTS: '1'
+    outputs:
+      skip: ${{ steps.pre.outputs.skip }}
     steps:
       - name: Skip prereleases
         id: pre
@@ -275,18 +268,74 @@ jobs:
             *) echo "skip=false" >> "$GITHUB_OUTPUT" ;;
           esac
 
+  brew-smoke:
+    # Installs the formula GoReleaser just pushed, from the public tap, the
+    # way users will, and runs its test, on each platform the formula ships
+    # (the same four legs as ci.yml's formula job; see its comments on the
+    # labels and the Intel leg). Each leg checks its runner's architecture
+    # and that brew installed that platform's binary, byte for byte, from the
+    # release's archive. Nothing needs this job: it runs after the release
+    # is public, so a red leg flags the release for a fix and cannot undo it;
+    # "Re-run failed jobs" reruns only that leg. A leg rerun after a newer
+    # final release has moved the tap formula fails at the byte comparison
+    # (brew installed the newer binary): expected, not a fault of this
+    # release. The gate is "!= 'true'" so that a missing
+    # gate output runs the smoke rather than skipping it.
+    name: Homebrew smoke test (${{ matrix.os }})
+    needs: [goreleaser, brew-gate]
+    if: needs.brew-gate.outputs.skip != 'true'
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, arch: x86_64, platform: linux_amd64 }
+          - { os: ubuntu-26.04-arm, arch: aarch64, platform: linux_arm64 }
+          - { os: macos-latest, arch: arm64, platform: darwin_arm64 }
+          - { os: macos-26-intel, arch: x86_64, platform: darwin_amd64 }
+    runs-on: ${{ matrix.os }}
+    permissions: {}
+    env:
+      TAG: ${{ github.event.inputs.tag || github.ref_name }}
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+      HOMEBREW_NO_ANALYTICS: '1'
+      HOMEBREW_NO_INSTALL_CLEANUP: '1'
+      HOMEBREW_NO_ENV_HINTS: '1'
+      ARCH: ${{ matrix.arch }}
+      PLATFORM: ${{ matrix.platform }}
+    steps:
+      - name: Check the runner's architecture
+        run: |
+          m=$(uname -m)
+          if [ "$m" != "$ARCH" ]; then
+            echo "::error::this runner is $m; the leg tests $PLATFORM ($ARCH)"; exit 1
+          fi
+
       - name: Put Homebrew on PATH (Linux)
         # Preinstalled on the Ubuntu image, but not on PATH.
-        if: steps.pre.outputs.skip == 'false' && runner.os == 'Linux'
+        if: runner.os == 'Linux'
         run: |
           if [ ! -x /home/linuxbrew/.linuxbrew/bin/brew ]; then
             echo "::error::no Homebrew at /home/linuxbrew/.linuxbrew on this runner image"; exit 1
           fi
           echo /home/linuxbrew/.linuxbrew/bin >> "$GITHUB_PATH"
 
-      - name: Install from basekick-labs/tap and run the formula's test
-        if: steps.pre.outputs.skip == 'false'
+      - name: Show Homebrew
+        # For the log only: never fails the leg.
         run: |
+          brew --version || true
+          brew config || true
+
+      - name: Install from basekick-labs/tap and run the formula's test
+        run: |
+          v=${TAG#v}
           brew install basekick-labs/tap/arc-mcp
-          test "$(arc-mcp --version)" = "${TAG#v}"
+          a="arc-mcp_${v}_${PLATFORM}.tar.gz"
+          curl -fsSL --retry 3 --retry-all-errors -o "$RUNNER_TEMP/$a" \
+            "https://github.com/basekick-labs/arc-mcp/releases/download/$TAG/$a"
+          tar -xzf "$RUNNER_TEMP/$a" -C "$RUNNER_TEMP" arc-mcp
+          if ! cmp "$RUNNER_TEMP/arc-mcp" "$(brew --prefix)/bin/arc-mcp"; then
+            echo "::error::brew did not install the binary of $a"; exit 1
+          fi
+          test "$(arc-mcp --version)" = "$v"
           brew test basekick-labs/tap/arc-mcp

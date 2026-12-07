@@ -38,12 +38,15 @@ func (g Groups) String() string {
 
 // ParseGroups reads a --tools / ARC_MCP_TOOLS value: group names separated
 // by commas, with case and surrounding spaces ignored and repeats allowed.
-// A value that names no group at all (empty, blank, only commas) means the
-// default, data, and blank reports that so the caller can say it. A name
-// that is not a group is an error naming it and listing the valid ones: a
-// typo in an opt-in is the user asking for something, and silently serving
-// less would hide it.
-func ParseGroups(value string) (g Groups, blank bool, err error) {
+// A name that is not a group is an error naming it and listing the valid
+// ones: a typo in an opt-in is the user asking for something, and silently
+// serving less would hide it. A value that names no group at all (empty,
+// blank, only commas) is an error too: the default, data, can be more than
+// what was asked for ("--tools= ops" leaves "ops" behind as a separate
+// argument and would serve the data tools instead). An unset or empty
+// ARC_MCP_TOOLS never reaches here: main reads it as unset, the default.
+func ParseGroups(value string) (Groups, error) {
+	var g Groups
 	names := 0
 	for _, item := range strings.Split(value, ",") {
 		name := strings.ToLower(strings.TrimSpace(item))
@@ -55,12 +58,12 @@ func ParseGroups(value string) (g Groups, blank bool, err error) {
 		case GroupOps:
 			g.Ops = true
 		default:
-			return Groups{}, false, fmt.Errorf("unknown tool group %q in --tools/ARC_MCP_TOOLS; the groups are %s and %s", strings.TrimSpace(item), GroupData, GroupOps)
+			return Groups{}, fmt.Errorf("unknown tool group %q in --tools/ARC_MCP_TOOLS; the groups are %s and %s", strings.TrimSpace(item), GroupData, GroupOps)
 		}
 		names++
 	}
 	if names == 0 {
-		return Groups{Data: true}, true, nil
+		return Groups{}, fmt.Errorf("--tools/ARC_MCP_TOOLS %q names no tool group: name at least one (-h lists them), or leave --tools out and ARC_MCP_TOOLS unset or empty for the default, %s", value, DefaultGroups)
 	}
-	return g, false, nil
+	return g, nil
 }

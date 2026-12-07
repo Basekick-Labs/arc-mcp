@@ -42,15 +42,45 @@ var oauthEnvs = []string{envOAuthIssuer, envOAuthResource, envOAuthAudience, env
 type oauthSettings struct {
 	issuer, resource, audience, jwksURL, scopes, mappingFile *string
 	untyped, proxyFromEnv                                    *bool
+	// scopesGiven counts --oauth-scopes on the command line (the
+	// environment's value is not counted).
+	scopesGiven *int
+}
+
+// scopesFlag is --oauth-scopes: like a string flag, it keeps the last value
+// it is given, and it also counts how many times the command line gave it,
+// so setupOAuth can refuse a repeat: "--oauth-scopes a --oauth-scopes b"
+// would require only b.
+type scopesFlag struct {
+	value string
+	given int
+}
+
+// String is nil-safe, as the flag package asks of a Value (it calls String
+// on a zero value of the type to decide whether to print the default).
+func (s *scopesFlag) String() string {
+	if s == nil {
+		return ""
+	}
+	return s.value
+}
+
+func (s *scopesFlag) Set(v string) error {
+	s.value = v
+	s.given++
+	return nil
 }
 
 func registerOAuthFlags(fs *flag.FlagSet) oauthSettings {
+	scopes := &scopesFlag{value: os.Getenv(envOAuthScopes)}
+	fs.Var(scopes, "oauth-scopes", "oauth mode: `scopes` every token must carry, space- or comma-separated, in one value (default: none)")
 	return oauthSettings{
 		issuer:       fs.String("oauth-issuer", os.Getenv(envOAuthIssuer), "oauth mode: the authorization server's issuer, exactly as its tokens' iss (a trailing slash counts)"),
 		resource:     fs.String("oauth-resource", os.Getenv(envOAuthResource), "oauth mode: this server's public MCP URL, as clients are configured with it (for example https://mcp.example.com/mcp)"),
 		audience:     fs.String("oauth-audience", os.Getenv(envOAuthAudience), "oauth mode: the aud value tokens must carry (default: --oauth-resource)"),
 		jwksURL:      fs.String("oauth-jwks-url", os.Getenv(envOAuthJWKSURL), "oauth mode: the authorization server's JWKS URL (default: discovered from the issuer's metadata)"),
-		scopes:       fs.String("oauth-scopes", os.Getenv(envOAuthScopes), "oauth mode: scopes every token must carry, space- or comma-separated (default: none)"),
+		scopes:       &scopes.value,
+		scopesGiven:  &scopes.given,
 		mappingFile:  fs.String("oauth-mapping-file", os.Getenv(envOAuthMapping), "oauth mode: JSON file mapping each identity (token subject) to its Arc token"),
 		untyped:      fs.Bool("oauth-untyped-tokens", envBool(envOAuthUntyped), "oauth mode: also accept access tokens typed JWT or untyped (Keycloak's default) that carry a scope (scope or scp) and nothing that marks an ID token (nonce, at_hash, c_hash, typ other than Bearer, aud naming azp); it assumes the authorization server puts no scope in ID tokens"),
 		proxyFromEnv: fs.Bool("oauth-proxy-from-env", envBool(envOAuthProxy), "oauth mode: fetch the authorization server's metadata and keys through HTTPS_PROXY (https only; a proxy that intercepts TLS with a CA this system trusts could change the keys)"),
@@ -148,6 +178,12 @@ func setupOAuth(s oauthSettings, arcVerify httpserve.Verifier) (*oauthMode, erro
 	if err := checkOAuthEnv(); err != nil {
 		return nil, err
 	}
+	// Each flag keeps its last value, but a scope list given twice most
+	// likely meant both: only the last would be required, fewer scopes
+	// than written. Refused, as an unquoted list is (checkStrays).
+	if n := *s.scopesGiven; n > 1 {
+		return nil, fmt.Errorf("--oauth-scopes is given %d times, and only the last value would apply: give every scope in one value, separated by spaces or commas (--oauth-scopes \"a b\")", n)
+	}
 	switch {
 	case *s.issuer == "":
 		return nil, errors.New("--auth-mode oauth needs --oauth-issuer (ARC_MCP_OAUTH_ISSUER)")
@@ -163,6 +199,12 @@ func setupOAuth(s oauthSettings, arcVerify httpserve.Verifier) (*oauthMode, erro
 	scopes, err := oauthgate.ParseScopes(*s.scopes)
 	if err != nil {
 		return nil, err
+	}
+	// A value that names no scope (an empty --oauth-scopes over a set
+	// ARC_MCP_OAUTH_SCOPES, or only spaces and commas) would require no
+	// scope at all. Only an unset or empty variable and no flag mean none.
+	if len(scopes) == 0 && (*s.scopesGiven > 0 || *s.scopes != "") {
+		return nil, errors.New("--oauth-scopes/ARC_MCP_OAUTH_SCOPES names no scope: leave --oauth-scopes out and ARC_MCP_OAUTH_SCOPES unset or empty to require none")
 	}
 	audience := *s.audience
 	if audience == "" {
