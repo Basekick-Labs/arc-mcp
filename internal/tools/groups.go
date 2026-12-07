@@ -12,6 +12,13 @@ const (
 	GroupData = "data"
 	// GroupOps is the operations tools, arc_health and arc_metrics. Opt-in.
 	GroupOps = "ops"
+	// GroupEnterprise is arc_enterprise: Arc's licence, clustering and
+	// schedulers, all Enterprise features, read with any valid token. Opt-in.
+	GroupEnterprise = "enterprise"
+	// GroupAdmin is arc_storage: compaction, tiered storage and the
+	// cluster's file manifest, which Arc serves only to an admin token.
+	// Opt-in, and named for the token it needs: compaction is in Arc OSS.
+	GroupAdmin = "admin"
 )
 
 // DefaultGroups is the value --tools has when nothing sets it.
@@ -19,12 +26,14 @@ const DefaultGroups = GroupData
 
 // Groups says which tool groups the server registers.
 type Groups struct {
-	Data bool
-	Ops  bool
+	Data       bool
+	Ops        bool
+	Enterprise bool
+	Admin      bool
 }
 
 // String lists the enabled groups in registration order, as --tools takes
-// them: "data", "ops" or "data,ops".
+// them: "data", "ops", "data,ops", "data,ops,enterprise" and so on.
 func (g Groups) String() string {
 	var names []string
 	if g.Data {
@@ -32,6 +41,12 @@ func (g Groups) String() string {
 	}
 	if g.Ops {
 		names = append(names, GroupOps)
+	}
+	if g.Enterprise {
+		names = append(names, GroupEnterprise)
+	}
+	if g.Admin {
+		names = append(names, GroupAdmin)
 	}
 	return strings.Join(names, ",")
 }
@@ -57,8 +72,12 @@ func ParseGroups(value string) (Groups, error) {
 			g.Data = true
 		case GroupOps:
 			g.Ops = true
+		case GroupEnterprise:
+			g.Enterprise = true
+		case GroupAdmin:
+			g.Admin = true
 		default:
-			return Groups{}, fmt.Errorf("unknown tool group %q in --tools/ARC_MCP_TOOLS; the groups are %s and %s", strings.TrimSpace(item), GroupData, GroupOps)
+			return Groups{}, fmt.Errorf("unknown tool group %q in --tools/ARC_MCP_TOOLS; the groups are %s, %s, %s and %s", strings.TrimSpace(item), GroupData, GroupOps, GroupEnterprise, GroupAdmin)
 		}
 		names++
 	}

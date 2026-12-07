@@ -83,6 +83,16 @@ gone; fail with the way forward rather than ignore them.
 {{- end }}
 {{- end }}
 {{- else }}
+{{- $tools := list }}
+{{- range splitList "," (join "," .Values.arc.tools) }}{{ $tools = append $tools (lower (trim .)) }}{{ end }}
+{{- if has "admin" $tools }}
+{{- if has "data" $tools }}
+{{- fail "arc.tools has admin with data: the admin group needs an admin Arc token, and the data tools would query with it. Run a second release with arc.tools={admin} (or admin,enterprise,ops) and the admin token, or auth.mode=passthrough or oauth." }}
+{{- end }}
+{{- if or (not .Values.http.tokenSecretRef.name) $insecureListen }}
+{{- fail "arc.tools has admin: every client of the endpoint acts with its admin Arc token, so set http.tokenSecretRef.name and leave http.insecureListen off." }}
+{{- end }}
+{{- end }}
 {{- if and (not .Values.http.tokenSecretRef.name) (not $insecureListen) }}
 {{- fail "set http.tokenSecretRef.name to a Secret holding the bearer token MCP clients send, or http.insecureListen=true to serve without one (anyone who can reach the Service then queries Arc with arc-mcp's token), or auth.mode=passthrough or oauth." }}
 {{- end }}

@@ -47,7 +47,7 @@ func signingKey(testing.TB) *rsa.PrivateKey {
 type arcFake struct {
 	mu      sync.Mutex
 	tokens  map[string]int64
-	seen    []string // "path token"
+	seen    []string // "path?query token"
 	down    atomic.Bool
 	queries atomic.Int64
 }
@@ -55,7 +55,7 @@ type arcFake struct {
 func (f *arcFake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	tok := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
 	f.mu.Lock()
-	f.seen = append(f.seen, r.URL.Path+" "+tok)
+	f.seen = append(f.seen, r.URL.RequestURI()+" "+tok)
 	id, ok := f.tokens[tok]
 	f.mu.Unlock()
 	if f.down.Load() {
@@ -79,6 +79,25 @@ func (f *arcFake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.URL.Path == "/health" || r.URL.Path == "/ready" || strings.HasPrefix(r.URL.Path, "/api/v1/metrics") {
 		_, _ = io.WriteString(w, `{"status":"ok"}`)
+		return
+	}
+	if r.URL.Path == "/api/v1/cluster/nodes" {
+		// One node, named after the token Arc saw: arc_enterprise passes it
+		// back to the caller.
+		b, _ := json.Marshal(map[string]any{"nodes": []any{map[string]any{"id": "node-of-" + tok}}, "total": 1})
+		_, _ = w.Write(b)
+		return
+	}
+	if r.URL.Path == "/api/v1/compaction/status" && tok == "arc-bob" {
+		// Arc's refusal for a token without admin.
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = io.WriteString(w, `{"success":false,"error":"Permission denied: admin required"}`)
+		return
+	}
+	if r.URL.Path == "/api/v1/compaction/history" {
+		// One job, named after the token Arc saw, for the cycle asked.
+		b, _ := json.Marshal(map[string]any{"cycle_id": r.URL.Query().Get("cycle_id"), "recent_jobs": []any{map[string]any{"id": "job-of-" + tok}}})
+		_, _ = w.Write(b)
 		return
 	}
 	f.queries.Add(1)
@@ -108,7 +127,8 @@ const resourcePath = "/mcp"
 
 // newGateRig is the oauth mode end to end: a JWKS, the verifier, a
 // mapping (alice -> arc-alice, bob -> arc-bob), callerauth, the Arc client
-// with mapped tokens, the MCP server with the data and ops tools, and
+// with mapped tokens, the MCP server with the data, ops, enterprise and
+// admin tools, and
 // httpserve with the gate, against arcFake.
 func newGateRig(t testing.TB, scopes ...string) *gateRig {
 	t.Helper()
@@ -145,7 +165,7 @@ func newGateRig(t testing.TB, scopes ...string) *gateRig {
 		t.Fatal(err)
 	}
 	server := mcp.NewServer(&mcp.Implementation{Name: "arc-mcp", Version: "test"}, nil)
-	tools.RegisterAll(server, client, tools.Groups{Data: true, Ops: true}, 500, 50_000)
+	tools.RegisterAll(server, client, tools.Groups{Data: true, Ops: true, Enterprise: true, Admin: true}, 500, 50_000)
 	r.server = server
 	r.srv = httptest.NewServer(httpserve.Handler(server, httpserve.Options{Gate: r.gate.Wrap, WellKnown: r.gate.Metadata(), MaxConcurrent: 16}))
 	t.Cleanup(r.srv.Close)
@@ -298,8 +318,14 @@ func TestGateScopes(t *testing.T) {
 	}
 }
 
-// Many identities at once, data and ops tools: each request reaches Arc
-// with exactly its own mapped token, and the access token never does.
+// Many identities at once, data, ops, enterprise and admin tools: each
+// request reaches Arc with exactly its own mapped token, and the access
+// token never does. Each identity's arc_enterprise nodes call and
+// arc_storage compaction_history call carry its own role filter or cycle id
+// to Arc, so a call that went out with the other identity's token shows as
+// that filter next to the wrong token. Arc refuses bob's token on
+// compaction_status for lacking admin, and only bob is told to ask the
+// operator.
 func TestEachIdentityReachesArcWithItsOwnToken(t *testing.T) {
 	logs := captureLog(t)
 	r := newGateRig(t)
@@ -340,7 +366,36 @@ func TestEachIdentityReachesArcWithItsOwnToken(t *testing.T) {
 			if !strings.Contains(text, "seen:"+users[sub]) {
 				errs <- sub + " got " + text
 			}
-			for _, ops := range []*mcp.CallToolParams{{Name: "arc_health"}, {Name: "arc_metrics", Arguments: map[string]any{"family": "memory"}}} {
+			role := map[string]string{"alice-sub": "writer", "bob-sub": "reader"}[sub]
+			res, err = cs.CallTool(t.Context(), &mcp.CallToolParams{Name: "arc_enterprise", Arguments: map[string]any{"view": "nodes", "role": role}})
+			switch {
+			case err != nil:
+				errs <- err.Error()
+			case res.IsError || !strings.Contains(fmt.Sprint(res.StructuredContent), "node-of-"+users[sub]):
+				errs <- fmt.Sprintf("%s: arc_enterprise nodes answered %v", sub, res.StructuredContent)
+			}
+			// Arc refuses bob's mapped token on compaction_status as lacking
+			// admin: the answer sends the user to the operator's mapping.
+			res, err = cs.CallTool(t.Context(), &mcp.CallToolParams{Name: "arc_storage", Arguments: map[string]any{"view": "compaction_status"}})
+			want := map[string]string{"alice-sub": "state:active", "bob-sub": "this server's operator map them to an admin token"}[sub]
+			switch {
+			case err != nil:
+				errs <- err.Error()
+			case res.IsError || !strings.Contains(fmt.Sprint(res.StructuredContent), want):
+				errs <- fmt.Sprintf("%s: arc_storage compaction_status answered %v", sub, res.StructuredContent)
+			}
+			cycle := map[string]int{"alice-sub": 1, "bob-sub": 2}[sub]
+			res, err = cs.CallTool(t.Context(), &mcp.CallToolParams{Name: "arc_storage", Arguments: map[string]any{"view": "compaction_history", "cycle_id": cycle}})
+			switch {
+			case err != nil:
+				errs <- err.Error()
+			case res.IsError || !strings.Contains(fmt.Sprint(res.StructuredContent), "job-of-"+users[sub]):
+				errs <- fmt.Sprintf("%s: arc_storage compaction_history answered %v", sub, res.StructuredContent)
+			}
+			for _, ops := range []*mcp.CallToolParams{
+				{Name: "arc_health"}, {Name: "arc_metrics", Arguments: map[string]any{"family": "memory"}},
+				{Name: "arc_enterprise", Arguments: map[string]any{"view": "capabilities"}},
+			} {
 				res, err := cs.CallTool(t.Context(), ops)
 				switch {
 				case err != nil:
@@ -369,7 +424,23 @@ func TestEachIdentityReachesArcWithItsOwnToken(t *testing.T) {
 			}
 		}
 	}
-	for _, want := range []string{"/api/v1/query", "/health", "/ready", "/api/v1/metrics/memory"} {
+	marked := map[string]int{}
+	for h := range paths {
+		for marker, tok := range map[string]string{"role=writer": "arc-alice", "role=reader": "arc-bob", "cycle_id=1&": "arc-alice", "cycle_id=2&": "arc-bob"} {
+			if strings.Contains(h, marker) {
+				marked[marker]++
+				if !strings.HasSuffix(h, " "+tok) {
+					t.Errorf("%s reached Arc with another identity's token: %q", marker, h)
+				}
+			}
+		}
+	}
+	for _, m := range []string{"role=writer", "role=reader", "cycle_id=1&", "cycle_id=2&"} {
+		if marked[m] == 0 {
+			t.Errorf("%s never reached Arc: %v", m, paths)
+		}
+	}
+	for _, want := range []string{"/api/v1/query", "/health", "/ready", "/api/v1/metrics/memory", "/api/v1/cluster ", "/api/v1/schedulers", "/api/v1/cluster/nodes?role=", "/api/v1/compaction/history?cycle_id=", "/api/v1/compaction/status"} {
 		for _, tok := range []string{"arc-alice", "arc-bob"} {
 			found := false
 			for p := range paths {

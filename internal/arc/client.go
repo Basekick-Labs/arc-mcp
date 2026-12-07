@@ -32,6 +32,12 @@ type Error struct {
 	// whole answer for a listing request that timed out (KindTimeout). Empty
 	// otherwise; UserMessage then gives the generic text.
 	Message string
+	// notServed marks a 404 that is Arc's own answer for a route it does
+	// not serve (see GetJSON); Kind stays KindNotFound.
+	notServed bool
+	// refusal is Arc's own error text for a 403 from GetJSON (see
+	// AdminRequired and LicenceRefused); Kind stays KindForbidden.
+	refusal string
 }
 
 // The Kind values Error can carry. The three permission kinds are kept
