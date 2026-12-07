@@ -149,12 +149,15 @@ jobs:
       - name: Check each archive's architecture
         # The formula job installs each archive on its own platform, but an
         # arm64 Mac would also run an amd64 binary (Rosetta). One file(1)
-        # here, on one runner; the patterns hold for both libmagic wordings
-        # of Mach-O ("64-bit x86_64 executable", "64-bit executable x86_64").
+        # here, on one runner. Anchored, so a universal (fat) binary fails;
+        # the Mach-O patterns take both libmagic wordings ("64-bit x86_64
+        # executable", "64-bit executable x86_64").
         run: |
           v=$(jq -r .version dist/metadata.json)
-          for c in 'linux_amd64|ELF 64-bit.*x86-64' 'linux_arm64|ELF 64-bit.*aarch64' \
-                   'darwin_amd64|Mach-O 64-bit.*x86_64' 'darwin_arm64|Mach-O 64-bit.*arm64'; do
+          for c in 'linux_amd64|^ELF 64-bit LSB (pie )?executable, x86-64,' \
+                   'linux_arm64|^ELF 64-bit LSB (pie )?executable, ARM aarch64,' \
+                   'darwin_amd64|^Mach-O 64-bit (x86_64 executable|executable x86_64)' \
+                   'darwin_arm64|^Mach-O 64-bit (arm64 executable|executable arm64)'; do
             p=${c%%|*}
             mkdir -p "$RUNNER_TEMP/arch/$p"
             tar -xzf "dist/arc-mcp_${v}_${p}.tar.gz" -C "$RUNNER_TEMP/arch/$p" arc-mcp
@@ -201,14 +204,16 @@ jobs:
     # release.yml's brew-smoke runs the same four legs; change both together.
     # - ubuntu-26.04-arm is pinned (there is no -latest arm label): move it
     #   when ubuntu-latest moves to a newer Ubuntu.
-    # - macos-26-intel: GitHub's Intel images have been held back since
-    #   August 2026 with a pinned Homebrew, so this leg proves the install on
+    # - macos-26-intel: GitHub's Intel images are held back at the
+    #   2026-08-24 image (Homebrew 6.0.18), so this leg proves the install on
     #   that image, not on the Homebrew an Intel user runs today. Homebrew
     #   lists macOS Intel as Tier 3 and plans to stop running on Intel in or
-    #   after September 2027; GitHub said x86_64 runners end around August
-    #   2027. When this leg fails for either reason, drop it (here and in
-    #   brew-smoke). If it queues too often for a per-PR job, run it on push
-    #   only: build the include list with fromJSON on github.event_name.
+    #   after September 2027; GitHub has announced no end date for
+    #   macos-26-intel (macOS 15 Intel retires 2027-11-29). When the leg
+    #   fails because Homebrew or the image dropped Intel, drop it (here and
+    #   in brew-smoke). If it is cancelled for want of a runner twice in a
+    #   week, run it on push to main only: build the include list with
+    #   fromJSON on github.event_name.
     name: Formula (${{ matrix.os }})
     needs: release-dry-run
     timeout-minutes: 15
@@ -264,12 +269,12 @@ jobs:
             echo "::error::a formula URL still points at a release"; exit 1
           fi
           brew install local/arcmcp-ci/arc-mcp
-          test "$(arc-mcp --version)" = "$v"
           a="dist/arc-mcp_${v}_${PLATFORM}.tar.gz"
           tar -xzf "$a" -C "$RUNNER_TEMP" arc-mcp
           if ! cmp "$RUNNER_TEMP/arc-mcp" "$(brew --prefix)/bin/arc-mcp"; then
             echo "::error::brew did not install the binary of $a"; exit 1
           fi
+          test "$(arc-mcp --version)" = "$v"
           brew test local/arcmcp-ci/arc-mcp
 
   extension:

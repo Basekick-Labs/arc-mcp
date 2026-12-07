@@ -276,8 +276,10 @@ jobs:
     # and that brew installed that platform's binary, byte for byte, from the
     # release's archive. Nothing needs this job: it runs after the release
     # is public, so a red leg flags the release for a fix and cannot undo it;
-    # "Re-run failed jobs" reruns only that leg. The gate is "!= 'true'" so
-    # that a missing gate output runs the smoke rather than skipping it.
+    # "Re-run failed jobs" reruns only that leg. A leg rerun after a newer
+    # final release has moved the tap formula fails on the version: expected,
+    # not a fault of this release. The gate is "!= 'true'" so that a missing
+    # gate output runs the smoke rather than skipping it.
     name: Homebrew smoke test (${{ matrix.os }})
     needs: [goreleaser, brew-gate]
     if: needs.brew-gate.outputs.skip != 'true'
@@ -327,11 +329,12 @@ jobs:
         run: |
           v=${TAG#v}
           brew install basekick-labs/tap/arc-mcp
-          test "$(arc-mcp --version)" = "$v"
           a="arc-mcp_${v}_${PLATFORM}.tar.gz"
-          curl -fsSL -o "$RUNNER_TEMP/$a" "https://github.com/basekick-labs/arc-mcp/releases/download/$TAG/$a"
+          curl -fsSL --retry 3 --retry-all-errors -o "$RUNNER_TEMP/$a" \
+            "https://github.com/basekick-labs/arc-mcp/releases/download/$TAG/$a"
           tar -xzf "$RUNNER_TEMP/$a" -C "$RUNNER_TEMP" arc-mcp
           if ! cmp "$RUNNER_TEMP/arc-mcp" "$(brew --prefix)/bin/arc-mcp"; then
             echo "::error::brew did not install the binary of $a"; exit 1
           fi
+          test "$(arc-mcp --version)" = "$v"
           brew test basekick-labs/tap/arc-mcp
