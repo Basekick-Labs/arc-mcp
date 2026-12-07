@@ -38,24 +38,33 @@ func TestUserMessage_QueryErrorsKeepTheFixAndLoseThePaths(t *testing.T) {
 			"arrow query failed: Catalog Error: Scalar Function with name nosuchfunc does not exist!\nDid you mean \"cosh\"?\n\nLINE 1: SELECT nosuchfunc(altitude) FROM read_parquet(['/app/.tmp/arc-uploads...\n               ^",
 			[]string{"nosuchfunc", `Did you mean "cosh"`}},
 		{"parser", "arrow query failed: Parser Error: SELECT clause without selection list", []string{"Parser Error"}},
+		// Verbatim from Arc main 359f6dc9 at 400. Its bodies carried no
+		// LINE block, and paths arrived as <path>.
+		{"binder, as Arc 27.01.1 sends it",
+			"arrow query failed: Binder Error: Referenced column \"altitud\" not found in FROM clause!\nCandidate bindings: \"altitude\", \"callsign\", \"time\"",
+			[]string{"Binder Error", `Candidate bindings: "altitude", "callsign", "time"`}},
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got := UserMessage(arcErrorFrom("query", 500, errBody(tt.raw)))
-			if !strings.HasPrefix(got, "The query failed: ") {
-				t.Fatalf("got %q", got)
-			}
-			for _, k := range tt.keep {
-				if !strings.Contains(got, k) {
-					t.Errorf("lost %q: %q", k, got)
+	// 500 is an Arc before 27.01.1; 400 is 27.01.1 and later, which answer a
+	// statement error with 400 and the same prefix.
+	for _, status := range []int{http.StatusInternalServerError, http.StatusBadRequest} {
+		for _, tt := range tests {
+			t.Run(fmt.Sprintf("%d %s", status, tt.name), func(t *testing.T) {
+				got := UserMessage(arcErrorFrom("query", status, errBody(tt.raw)))
+				if !strings.HasPrefix(got, "The query failed: ") {
+					t.Fatalf("got %q", got)
 				}
-			}
-			for _, leak := range []string{"LINE 1", "/app/", "read_parquet([", "arrow query failed"} {
-				if strings.Contains(got, leak) {
-					t.Errorf("leaked %q: %q", leak, got)
+				for _, k := range tt.keep {
+					if !strings.Contains(got, k) {
+						t.Errorf("lost %q: %q", k, got)
+					}
 				}
-			}
-		})
+				for _, leak := range []string{"LINE 1", "/app/", "read_parquet([", "arrow query failed"} {
+					if strings.Contains(got, leak) {
+						t.Errorf("leaked %q: %q", leak, got)
+					}
+				}
+			})
+		}
 	}
 }
 
@@ -140,6 +149,16 @@ func TestUserMessage_OtherFailuresStayGeneric(t *testing.T) {
 		{"query", 500, errBody("arrow query failed: HTTP Error: Unable to connect to s3://bucket")},
 		{"query", 500, []byte("<html>500 Internal Server Error</html>")},
 		{"list databases", 500, errBody("arrow query failed: Binder Error: x")},
+		// Arc 27.01.1 and later: storage and network errors answer 503, as
+		// measured with an unreadable file (Arc's own <path> already in it).
+		{"query", 503, errBody("arrow query failed: IO Error: Cannot open file \"<path>\": Permission denied")},
+		{"query", 503, errBody("arrow query failed: HTTP Error: Unable to connect to s3://bucket")},
+		// A DuckDB class Arc blames on the statement (400) that is not one
+		// the model can fix (Permission, Missing Extension, AutoLoad): not
+		// the first-line refusal text, which is not path-scrubbed. Synthetic
+		// bodies: the Arc these were measured against produced neither.
+		{"query", 400, errBody("arrow query failed: Permission Error: Cannot access file \"/data/arc/x.parquet\" - file system operations are disabled by configuration")},
+		{"query", 400, errBody("arrow query failed: Missing Extension Error: Function \"st_read\" is in the spatial extension; read /opt/duckdb/ext/spatial.duckdb_extension")},
 	} {
 		if got := UserMessage(arcErrorFrom(tc.op, tc.status, tc.body)); got != generic {
 			t.Errorf("%s %d %q: got %q, want generic", tc.op, tc.status, tc.body, got)
@@ -151,9 +170,14 @@ func TestUserMessage_OtherFailuresStayGeneric(t *testing.T) {
 }
 
 func TestUserMessage_MemoryAndTimeoutSayWhatToChange(t *testing.T) {
-	oom := UserMessage(arcErrorFrom("query", 500, errBody("arrow query failed: Out of Memory Error: failed to allocate block of 262144 bytes (/tmp/duckdb_spill)")))
-	if !strings.Contains(oom, "ran out of memory") || strings.Contains(oom, "/tmp") {
-		t.Errorf("OOM: %q", oom)
+	for _, status := range []int{http.StatusInternalServerError, http.StatusServiceUnavailable} {
+		err := arcErrorFrom("query", status, errBody("arrow query failed: Out of Memory Error: failed to allocate block of 262144 bytes (/tmp/duckdb_spill)"))
+		if got := UserMessage(err); !strings.Contains(got, "ran out of memory") || strings.Contains(got, "/tmp") {
+			t.Errorf("HTTP %d OOM: %q", status, got)
+		}
+		if !OutOfMemory(err) {
+			t.Errorf("HTTP %d OOM was not classified", status)
+		}
 	}
 	notOOM := UserMessage(arcErrorFrom("query", 500, errBody("arrow query failed: Conversion Error: Could not convert string 'Out of Memory Error' to INT32")))
 	if strings.Contains(notOOM, "ran out of memory") {
@@ -177,17 +201,32 @@ func TestClient_Query_LongErrorBodyStillParses(t *testing.T) {
 	if len(body) < 4*maxErrorBodyBytes {
 		t.Fatalf("fixture too short: %d bytes", len(body))
 	}
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(500)
-		_, _ = w.Write(body)
-	}))
-	defer srv.Close()
+	for _, status := range []int{http.StatusInternalServerError, http.StatusBadRequest} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(status)
+			_, _ = w.Write(body)
+		}))
 
-	_, err := NewClient(srv.URL, "tok", time.Second).Query(context.Background(), "db", "SELECT 1")
-	got := UserMessage(err)
-	if !strings.Contains(got, `Candidate bindings: "altitude"`) || strings.Contains(got, "/app/") {
-		t.Errorf("got %q", got)
+		_, err := NewClient(srv.URL, "tok", time.Second).Query(context.Background(), "db", "SELECT 1")
+		srv.Close()
+		got := UserMessage(err)
+		if !strings.HasPrefix(got, "The query failed: ") || !strings.Contains(got, `Candidate bindings: "altitude"`) || strings.Contains(got, "/app/") {
+			t.Errorf("HTTP %d: got %q", status, got)
+		}
+	}
+}
+
+// Only the query route reads a 400 as DuckDB's: another route's 400 keeps
+// Arc's refusal, and its Kind, whatever its text looks like.
+func TestArcErrorFrom_DuckDBBodyOnlyOnTheQueryRoute(t *testing.T) {
+	body := errBody("arrow query failed: Binder Error: Referenced column \"x\" not found in FROM clause!\nCandidate bindings: \"y\"")
+	if e := arcErrorFrom("query", 400, body); e.Kind != KindQuery {
+		t.Errorf("query: Kind = %q, want %q", e.Kind, KindQuery)
+	}
+	e := arcErrorFrom("list measurements", 400, body)
+	if want := `arrow query failed: Binder Error: Referenced column "x" not found in FROM clause!`; e.Kind != KindServer || e.Message != want {
+		t.Errorf("list measurements: Kind = %q, Message = %q; want %q, %q (Arc's first line as a refusal)", e.Kind, e.Message, KindServer, want)
 	}
 }
 

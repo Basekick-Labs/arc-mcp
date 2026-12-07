@@ -163,9 +163,8 @@ func TestListingRoutes_OtherStatusesAreNotScoped(t *testing.T) {
 	}
 }
 
-// A 400 is Arc refusing the request as invalid, with a fixed validation
-// message the model can act on; a 429 is its governance refusing a query,
-// with a fixed reason. Other statuses keep the generic text.
+// Arc's 400 validation refusals keep their short message, while DuckDB query
+// errors retain safe, actionable details. A 429 carries the governance reason.
 func TestUserMessage_ValidationRefusalCarriesArcsWords(t *testing.T) {
 	long := strings.Repeat("x", 400)
 	tests := []struct {
@@ -174,6 +173,8 @@ func TestUserMessage_ValidationRefusalCarriesArcsWords(t *testing.T) {
 		want   string
 	}{
 		{400, `{"success":false,"error":"Dangerous SQL operation not allowed"}`, "Arc refused the request: Dangerous SQL operation not allowed"},
+		{400, `{"success":false,"error":"Binder Error: Referenced column \"altitud\" not found\nCandidate bindings: \"altitude\"\n\nLINE 1: SELECT altitud FROM read_parquet(['/app/data/db/cpu/x.parquet'])"}`, "The query failed: Binder Error: Referenced column \"altitud\" not found\nCandidate bindings: \"altitude\""},
+		{400, `{"success":false,"error":"Invalid Input Error: File '/app/data/db/cpu/x.parquet' too small to be a Parquet file"}`, "Arc returned an error — see server logs for details."},
 		{400, `{"success":false,"error":"first line\nLINE 1: SELECT secret_path"}`, "Arc refused the request: first line"},
 		{400, `{"success":false,"error":"` + long + `"}`, "Arc refused the request: " + long[:300] + "…"},
 		{500, `{"success":false,"error":"IO Error: /data/arc/x.parquet"}`, "Arc returned an error — see server logs for details."},

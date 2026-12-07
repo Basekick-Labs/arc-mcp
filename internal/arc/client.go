@@ -26,8 +26,9 @@ type Error struct {
 	// Message is text safe to show the model, set where it can act on it:
 	// Arc's fixed validation message for a refused request (HTTP 400), its
 	// governance reason for a refused query (HTTP 429), the fixable part of
-	// a failed query (redacted, see queryErrorText), a fixed hint for a
-	// query that ran out of memory, timed out or lost data mid-run, or the
+	// a failed query (redacted, see queryErrorText; HTTP 500, or from Arc
+	// 27.01.1 HTTP 400 with KindQuery), a fixed hint for a query that ran
+	// out of memory, timed out or lost data mid-run, or the
 	// whole answer for a listing request that timed out (KindTimeout). Empty
 	// otherwise; UserMessage then gives the generic text.
 	Message string
@@ -106,12 +107,25 @@ func arcErrorFrom(op string, statusCode int, snippet []byte) *Error {
 	e := &Error{Kind: kind, Status: statusCode, Detail: detail}
 	switch {
 	case statusCode == http.StatusBadRequest:
-		e.Message = refusalText(snippet)
+		// Arc 27.01.1 and later answer a DuckDB statement error with 400
+		// (before, 500): its fixable part, redacted, as on the 500 path. A
+		// DuckDB class that is not fixable stays generic: refusalText is
+		// for Arc's own refusals and does not remove paths.
+		if op == "query" && isDuckDBError(snippet) {
+			if message := queryErrorFromBody(snippet); message != "" {
+				e.Kind = KindQuery
+				e.Message = message
+			}
+		} else {
+			e.Message = refusalText(snippet)
+		}
 	case statusCode == http.StatusTooManyRequests:
 		// Arc's governance refusal: a fixed reason such as "Rate limit
 		// exceeded: 10 queries per minute" or "Daily query quota exceeded".
 		e.Message = refusalText(snippet)
 	case op == "query" && statusCode == http.StatusInternalServerError:
+		// Every DuckDB failure on an Arc before 27.01.1; on later ones,
+		// what Arc does not classify (a damaged file, an internal error).
 		if isOutOfMemory(snippet) {
 			e.Message = outOfMemoryHint
 		} else {
@@ -119,10 +133,18 @@ func arcErrorFrom(op string, statusCode int, snippet []byte) *Error {
 		}
 	case op == "query" && statusCode == http.StatusGatewayTimeout:
 		e.Message = timedOutHint
-	case op == "query" && statusCode == http.StatusServiceUnavailable && strings.Contains(errorField(snippet), "retry the query"):
-		// Arc's fixed answer when data the query read was removed while it
-		// ran (retention, compaction, a delete): the one failure a retry fixes.
-		e.Message = "data it read was removed while it ran (retention, compaction or a delete). Run it again once."
+	case op == "query" && statusCode == http.StatusServiceUnavailable:
+		// Arc 27.01.1 and later answer out of memory, storage and network
+		// errors with 503 (before, 500). Out of memory gets its hint and Arc's
+		// own answer for data removed mid-run gets the retry hint; other 503s
+		// stay generic.
+		if isOutOfMemory(snippet) {
+			e.Message = outOfMemoryHint
+		} else if strings.Contains(errorField(snippet), "retry the query") {
+			// Arc's fixed answer when data the query read was removed while it
+			// ran (retention, compaction, a delete): the one failure a retry fixes.
+			e.Message = "data it read was removed while it ran (retention, compaction or a delete). Run it again once."
+		}
 	}
 	return e
 }
@@ -135,7 +157,9 @@ const outOfMemoryHint = "Arc ran out of memory running it. Aggregate (time_bucke
 // is advice for the model's own query.
 func OutOfMemory(err error) bool {
 	var ae *Error
-	return errors.As(err, &ae) && ae.Kind == KindServer && ae.Status == http.StatusInternalServerError && ae.Message == outOfMemoryHint
+	return errors.As(err, &ae) && ae.Kind == KindServer &&
+		(ae.Status == http.StatusInternalServerError || ae.Status == http.StatusServiceUnavailable) &&
+		ae.Message == outOfMemoryHint
 }
 
 // timedOutHint is the hint for a query that ran out of time, in Arc or in
