@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"net/url"
@@ -8,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 	"unicode"
 
 	"github.com/basekick-labs/arc-mcp/internal/arc"
@@ -16,7 +18,9 @@ import (
 
 // arc_storage (group admin, opt-in through --tools) reads compaction, tiered
 // storage and the cluster's file manifest. Arc serves every route it reads
-// only to a token with the admin permission. Each call is one GET to a
+// only to a token with the admin permission (tiered storage since 26.02.2,
+// compaction since 26.09.3, the file manifest since it appeared in 26.05.1).
+// Each call is one GET to a
 // constant path: ids never go into a path (Arc's router does not unescape
 // one).
 
@@ -33,11 +37,11 @@ type storageView struct {
 
 const (
 	compactionOff = "Compaction is off on the answering node (compaction.enabled=false in Arc's configuration)."
-	tieringOff    = "This Arc does not serve tiered storage: it is not enabled (tiered_storage.enabled), or was not licensed, when Arc started."
+	tieringOff    = "This Arc does not serve tiered storage: it is not enabled (tiered_storage.enabled), or was not licensed, when Arc started, or failed to start (see Arc's log)."
 )
 
 var (
-	storageViewNames = []string{"compaction_status", "compaction_stats", "compaction_candidates", "compaction_history", "tiering_status", "tiering_stats", "tiering_files", "cluster_files"}
+	storageViewNames = []string{"compaction_status", "compaction_stats", "compaction_candidates", "compaction_history", "tiering_status", "tiering_stats", "tiering_files", "tiering_policies", "cluster_files"}
 	storageViews     = map[string]storageView{
 		"compaction_status":     {route: "/api/v1/compaction/status", notServed: stateNotEnabled, notServedText: compactionOff},
 		"compaction_stats":      {route: "/api/v1/compaction/stats", list: "recent_jobs", oldestFirst: true, notServed: stateNotEnabled, notServedText: compactionOff},
@@ -46,13 +50,14 @@ var (
 		"tiering_status":        {route: "/api/v1/tiering/status", notServed: stateNotServed, notServedText: tieringOff},
 		"tiering_stats":         {route: "/api/v1/tiering/stats", list: "recent_migrations", notServed: stateNotServed, notServedText: tieringOff},
 		"tiering_files":         {route: "/api/v1/tiering/files", list: "files", notServed: stateNotServed, notServedText: tieringOff},
+		"tiering_policies":      {route: "/api/v1/tiering/policies", list: "policies", notServed: stateNotServed, notServedText: tieringOff},
 		"cluster_files":         {route: "/api/v1/cluster/files", list: "files", notServed: stateNotServed, notServedText: "This Arc does not serve /api/v1/cluster/files (Arc serves it since 26.05.1, and pages it since 26.06.2)."},
 	}
 	// storageArgViews says which views take which argument.
 	storageArgViews = map[string][]string{
-		"database": {"tiering_files", "cluster_files"},
+		"database": {"tiering_files", "tiering_policies", "cluster_files"},
 		"tier":     {"tiering_files"},
-		"limit":    {"compaction_candidates", "compaction_history", "tiering_files", "cluster_files"},
+		"limit":    {"compaction_candidates", "compaction_history", "tiering_files", "tiering_policies", "cluster_files"},
 		"cursor":   {"cluster_files"},
 		"cycle_id": {"compaction_history"},
 	}
@@ -97,11 +102,11 @@ type StorageResult struct {
 	View                   string `json:"view"`
 	State                  string `json:"state" jsonschema:"active, not_enabled, not_licensed, not_served (Arc does not serve the route) or needs_admin (the token lacks admin)."`
 	Reason                 string `json:"reason,omitempty"`
-	Data                   any    `json:"data,omitempty" jsonschema:"Arc's answer, numbers exact, strings capped at 500 characters; the listed items cut to fit."`
+	Data                   any    `json:"data,omitempty" jsonschema:"Arc's answer, numbers exact, strings capped at 500 characters; the listed items cut to fit. tiering_policies: sorted, filtered and reduced by arc-mcp (no count; unknown ids and times and withheld names left out)."`
 	Returned               *int   `json:"returned,omitempty" jsonschema:"The items in data's list."`
-	Total                  *int   `json:"total,omitempty" jsonschema:"compaction_candidates: Arc's count of every candidate."`
+	Total                  *int   `json:"total,omitempty" jsonschema:"compaction_candidates: Arc's count of every candidate. tiering_policies: the policies that match, before limit and the size limit."`
 	Truncated              bool   `json:"truncated,omitempty" jsonschema:"Items left out to fit limit or the size limit."`
-	Complete               *bool  `json:"complete,omitempty" jsonschema:"tiering_files, cluster_files: whether this answer holds every matching file (cluster_files: false while next_cursor is set)."`
+	Complete               *bool  `json:"complete,omitempty" jsonschema:"tiering_files, tiering_policies, cluster_files: whether this answer holds every matching file or policy (cluster_files: false while next_cursor is set)."`
 	NextCursor             string `json:"next_cursor,omitempty" jsonschema:"cluster_files: pass as cursor for the next page, even when this page is empty."`
 	TierFilterIgnoredByArc bool   `json:"tier_filter_ignored_by_arc,omitempty"`
 }
@@ -114,7 +119,7 @@ func storageInputSchema() map[string]any {
 		"type": "object",
 		"properties": map[string]any{
 			"view":     map[string]any{"type": "string", "description": "What to read: " + orList(storageViewNames) + ".", "enum": storageViewNames},
-			"database": map[string]any{"type": "string", "description": only("database") + "only this database's files.", "maxLength": 64},
+			"database": map[string]any{"type": "string", "description": only("database") + "only this database's files (tiering_policies: its policy).", "maxLength": 64},
 			"tier":     map[string]any{"type": "string", "description": only("tier") + "only files in this tier (empty: both).", "enum": []string{"", "hot", "cold"}},
 			"limit":    map[string]any{"type": "integer", "description": only("limit") + "at most this many items (0: 100; compaction_history: 10, at most 100).", "minimum": 0, "maximum": maxStorageLimit},
 			"cursor":   map[string]any{"type": "string", "description": only("cursor") + "the next_cursor of the previous page (empty: the first page).", "maxLength": maxCursorLen},
@@ -166,9 +171,13 @@ func RegisterStorage(server *mcp.Server, client *arc.Client, maxResponseChars in
 		Description: "Read Arc's storage maintenance (needs an Arc token with the admin permission). view: " +
 			"compaction_status, compaction_stats, compaction_candidates (partitions waiting; Arc lists storage to answer), compaction_history (recent jobs, oldest first; cycle_id filters), " +
 			"tiering_status, tiering_stats, tiering_files (database and tier filter it), " +
+			"tiering_policies (the per-database tiering policies, sorted by database; limit stops at 1000 with no cursor, and database finds any one by name; " +
+			"hot_max_age_days null means the default of the node that applies it, which arc-mcp does not read: Arc reports it per database at /api/v1/tiering/policies/<database>/effective; " +
+			"Arc keeps a policy after its database is deleted; a name outside Arc's rule for naming a new database (a letter, then up to 63 letters, digits, _ or -) (this includes an edge-sync hub's spoke namespaces that break it, with a dot, a space or a leading digit) is withheld: database_withheld true, and database cannot find it), " +
 			"cluster_files (the cluster's file manifest, a page at a time on Arc 26.06.2 and later). " +
 			"Each answer has a state: active, not_enabled, not_licensed, not_served or needs_admin; these are results to report, not failures. " +
-			"Compaction and tiering are the answering node's own (compaction runs on the node holding the compactor lease). " +
+			"Compaction and tiering are the answering node's own (compaction runs on the node holding the compactor lease), " +
+			"except tiering_policies on Arc 27.01.1 and later: once a cluster has adopted its tiering policies (arc_enterprise's cluster view, if served, shows cluster_policies.kinds.tiering.seeded true, unless cluster_policies is listed in omitted to fit the response size), every node answers with the cluster-wide ones. " +
 			"cluster_files is costly for Arc: a first page (no cursor) can sort every manifest key, and a database filter reads and sorts all that database's files on every page. " +
 			"To read more, pass next_cursor as cursor; do not request the first page again. An empty page with next_cursor is not the end.",
 		InputSchema: storageInputSchema(),
@@ -266,6 +275,9 @@ func readStorage(ctx context.Context, client *arc.Client, args StorageArgs, maxC
 		}
 	}
 	res.State = stateActive
+	if args.View == "tiering_policies" {
+		return tieringPolicies(res, args, obj, maxChars)
+	}
 	data := capStrings(obj).(map[string]any)
 	if args.View == "compaction_history" && args.CycleID > 0 && obj["cycle_id"] == nil {
 		res.Reason = "This Arc does not filter compaction history by cycle_id (Arc releases up to 26.09.4 do not), so its unfiltered jobs are not shown. Call again without cycle_id for the latest jobs."
@@ -343,6 +355,123 @@ func tieringFiles(res StorageResult, args StorageArgs, data map[string]any, file
 		d["files"] = files[:k]
 		complete := !r.TierFilterIgnoredByArc && k == len(files) && len(files) < limit
 		r.Data, r.Returned, r.Truncated, r.Complete = d, &k, k < len(files), &complete
+	}, maxChars)
+}
+
+// tieringPolicies answers tiering_policies. Arc lists the policies from a
+// map, takes no limit and has no paging: arc-mcp sorts them by database
+// (ties by id), filters on database here, then cuts to limit and to fit.
+//
+// A policy's database is the only free text in the answer, and Arc has not
+// always checked it when a policy is written. So a name outside Arc's rule
+// for naming a new database (isValidDatabaseName, databaseName here) never
+// reaches the model: the row says database_withheld instead. That also
+// withholds names Arc does hold, such as an edge-sync hub's spoke
+// namespaces (which may carry dots or spaces): showing them is not worth
+// letting arbitrary text through.
+//
+// Arc can list a policy with id 0 and zero times (releases up to 26.09.4 do
+// for one set since their last restart); those fields are dropped rather
+// than shown as "created in year 1".
+func tieringPolicies(res StorageResult, args StorageArgs, obj map[string]any, maxChars int) (StorageResult, string, string) {
+	raw, ok := obj["policies"].([]any)
+	if !ok {
+		if obj["policies"] != nil {
+			return res, "", errNotArc.Error()
+		}
+		raw = []any{} // defensive: Arc always sends a list
+	}
+	type policy struct {
+		name         string
+		id           int64
+		withheld     bool
+		timesUnknown bool
+		row          map[string]any
+	}
+	all := make([]policy, 0, len(raw))
+	for _, item := range raw {
+		m, isObj := item.(map[string]any)
+		if !isObj {
+			all = append(all, policy{withheld: true, row: map[string]any{"database_withheld": true}})
+			continue
+		}
+		p := policy{row: cloneMap(m)}
+		p.id, _ = toInt(m["id"])
+		if name, isStr := m["database"].(string); isStr && databaseName.MatchString(name) {
+			p.name = name
+		} else {
+			p.withheld = true
+			delete(p.row, "database")
+			p.row["database_withheld"] = true
+		}
+		if n, err := toInt(m["id"]); err == nil && n == 0 {
+			delete(p.row, "id")
+		}
+		for _, k := range []string{"created_at", "updated_at"} {
+			if s, isStr := m[k].(string); isStr {
+				if t, err := time.Parse(time.RFC3339Nano, s); err == nil && t.IsZero() {
+					delete(p.row, k)
+					p.timesUnknown = true
+				}
+			}
+		}
+		all = append(all, p)
+	}
+	slices.SortStableFunc(all, func(a, b policy) int {
+		switch {
+		case a.withheld != b.withheld:
+			if a.withheld {
+				return 1
+			}
+			return -1
+		case a.name != b.name:
+			return strings.Compare(a.name, b.name)
+		}
+		return cmp.Compare(a.id, b.id)
+	})
+	matching := all
+	if args.Database != "" {
+		// A withheld row's name is "", never args.Database; the check is
+		// kept so the filter cannot match one if that changes.
+		matching = slices.DeleteFunc(slices.Clone(all), func(p policy) bool { return p.withheld || p.name != args.Database })
+	}
+	withheld := 0
+	for _, p := range matching {
+		if p.withheld {
+			withheld++
+		}
+	}
+	rows := make([]any, len(matching))
+	for i, p := range matching {
+		rows[i] = capStrings(p.row)
+	}
+	data := cloneMap(obj)
+	delete(data, "policies")
+	delete(data, "count")
+	data = capStrings(data).(map[string]any)
+	total := len(matching)
+	n := min(total, storageLimit(args))
+	return fitItems(res, "arc_storage", res.View, n, func(r *StorageResult, k int) {
+		var reason []string
+		if args.Database != "" && total == 0 {
+			reason = append(reason, "No custom policy for "+args.Database+" in this answer (which does not say whether "+args.Database+" exists): on the answering node its hot age is that node's default, which Arc reports at /api/v1/tiering/policies/"+args.Database+"/effective (not read here).")
+		}
+		if withheld > 0 {
+			reason = append(reason, countPhrase(withheld, "matching policy (shown or cut) has", "matching policies (shown or cut) have")+" no database name arc-mcp shows: outside Arc's rule for naming a new database, or none (database_withheld). Read those on Arc directly.")
+		}
+		unknown := 0
+		for _, p := range matching[:k] {
+			if p.timesUnknown {
+				unknown++
+			}
+		}
+		if unknown > 0 {
+			reason = append(reason, "Arc did not report when "+countPhrase(unknown, "of these policies was", "of these policies were")+" set (Arc releases up to 26.09.4, for example, list a policy set since their last restart without its id or times).")
+		}
+		d := cloneMap(data)
+		d["policies"] = rows[:k]
+		complete := k == total
+		r.Reason, r.Data, r.Returned, r.Total, r.Truncated, r.Complete = strings.Join(reason, " "), d, &k, &total, k < total, &complete
 	}, maxChars)
 }
 
@@ -448,4 +577,12 @@ func storageErrorText(client *arc.Client, route string, err error) string {
 		return "Arc refused " + route + " (HTTP 403) for a reason other than the token's admin permission or the licence (a proxy in front of Arc, say). Ask the user to check."
 	}
 	return enterpriseErrorText(client, route, err)
+}
+
+// countPhrase is n with the singular or plural phrase after it.
+func countPhrase(n int, one, many string) string {
+	if n == 1 {
+		return "1 " + one
+	}
+	return strconv.Itoa(n) + " " + many
 }
